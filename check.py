@@ -38,30 +38,30 @@ def parse(text):
             slots[cur] = False
     return slots
 
-# def call():
-#     url = ("https://api.callmebot.com/start.php?user=@deveshsalke"
-#            "&text=" + urllib.parse.quote_plus("Slots are available now")
-#            + "&lang=en-US-Standard-B&rpt=2&timeout=30")
-#     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-#     with urllib.request.urlopen(req, timeout=60) as r:
-#         print("CallMeBot reply:", r.status, r.read().decode(errors="ignore")[:300])
+ def call():
+     url = ("https://api.callmebot.com/start.php?user=@deveshsalke"
+            "&text=" + urllib.parse.quote_plus("Slots are available now")
+            + "&lang=en-US-Standard-B&rpt=2&timeout=30")
+     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+     with urllib.request.urlopen(req, timeout=60) as r:
+         print("CallMeBot reply:", r.status, r.read().decode(errors="ignore")[:300])
 
-def call():
-    users = ["deveshsalke", "Pratikshit1997"]
-    ok = 0
-    for user in users:
-        url = ("https://api.callmebot.com/start.php?user=@" + user
-               + "&text=" + urllib.parse.quote_plus("Slots are available now")
-               + "&lang=en-US-Standard-B&rpt=2&timeout=30")
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as r:
-                print(f"Call to @{user}:", r.status, r.read().decode(errors="ignore")[:300])
-            ok += 1
-        except Exception as e:
-            print(f"Call to @{user} failed:", e)
-    if ok == 0:
-        raise RuntimeError("All calls failed")
+# def call():
+#     users = ["deveshsalke", "Pratikshit1997"]
+#     ok = 0
+#     for user in users:
+#         url = ("https://api.callmebot.com/start.php?user=@" + user
+#                + "&text=" + urllib.parse.quote_plus("Slots are available now")
+#                + "&lang=en-US-Standard-B&rpt=2&timeout=30")
+#         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+#         try:
+#             with urllib.request.urlopen(req, timeout=90) as r:
+#                 print(f"Call to @{user}:", r.status, r.read().decode(errors="ignore")[:300])
+#             ok += 1
+#         except Exception as e:
+#             print(f"Call to @{user} failed:", e)
+#     if ok == 0:
+#         raise RuntimeError("All calls failed")
 
 def main():
     if os.environ.get("TEST") == "true":
