@@ -10,6 +10,7 @@ TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+
 def fetch_text(browser):
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
@@ -19,6 +20,7 @@ def fetch_text(browser):
         return page.inner_text("body")
     finally:
         ctx.close()
+
 
 def parse(text):
     slots, day, cur = {}, None, None
@@ -38,6 +40,7 @@ def parse(text):
             slots[cur] = False
     return slots
 
+
 def call():
     users = ["deveshsalke", "Pratikshit1997"]
     ok = 0
@@ -54,6 +57,7 @@ def call():
             print(f"Call to @{user} failed:", e)
     if ok == 0:
         raise RuntimeError("All calls failed")
+
 
 def main():
     if os.environ.get("TEST") == "true":
@@ -89,5 +93,6 @@ def main():
                 break
             time.sleep(max(0, INTERVAL - (time.time() - started)))
         browser.close()
+
 
 main()
