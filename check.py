@@ -7,6 +7,7 @@ RUN_MINUTES = 340      # how long one job keeps checking
 INTERVAL = 60          # seconds between checks
 USER = "deveshsalke"
 MAX_SPOKEN = 3         # max slots read out in the voice message
+PAY_WAIT = 480         # seconds to keep the payment session open for you
 
 # Booking window, 24h clock, both ends inclusive: 6:30 PM to 9:30 PM
 WIN_START = 18 * 60 + 30
@@ -18,6 +19,8 @@ EMAIL = os.environ.get("BOOK_EMAIL") or "salkedevesh@gmail.com"
 MOBILE = os.environ.get("BOOK_MOBILE") or "8369668005"
 TG_TOKEN = os.environ.get("TG_TOKEN") or "9233680121:AAF1atm9m3gVylTUhqEY6lsT7y9ym4rtxVQ"
 TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
+# UPI ID for the payment request. Set to "" to get a UPI QR screenshot instead.
+UPI_ID = os.environ.get("UPI_ID") or "8369668005@upi"
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
@@ -144,46 +147,132 @@ def telegram_photo(path, caption=""):
         print("Telegram photo:", r.status)
 
 
-# ---------- booking ----------
-def grab_payment_url(ctx, page, before):
-    """Wait up to 40s for a redirect, popup tab, or payment iframe; return its URL."""
-    deadline = time.time() + 40
+# ---------- Razorpay checkout ----------
+def rz_frame(page, timeout=30):
+    """Find the Razorpay checkout iframe."""
+    deadline = time.time() + timeout
     while time.time() < deadline:
-        for pg in ctx.pages:
-            if pg.url not in ("about:blank", before):
-                return pg.url
-        for f in page.frames[1:]:
-            if f.url and f.url != "about:blank":
-                return f.url
+        for f in page.frames:
+            if "api.razorpay.com/v1/checkout" in (f.url or ""):
+                return f
         page.wait_for_timeout(500)
     return None
 
 
+def frame_text(frame):
+    try:
+        return frame.locator("body").inner_text(timeout=3000)
+    except Exception:
+        return ""
+
+
+def click_text(frame, pattern, timeout=3000):
+    try:
+        frame.get_by_text(re.compile(pattern, re.I)).first.click(timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
+def shot(page, path):
+    """Screenshot the checkout popup, or the whole page if that fails."""
+    try:
+        page.locator("iframe.razorpay-checkout-frame").first.screenshot(path=path, timeout=5000)
+    except Exception:
+        page.screenshot(path=path)
+
+
+def pay_flow(page, picked):
+    """Drive the Razorpay popup to UPI, notify you, and wait for the result."""
+    frame = rz_frame(page)
+    if not frame:
+        page.screenshot(path="pay.png")
+        telegram_photo("pay.png", "Razorpay checkout did not open")
+        telegram("Razorpay checkout did not open. Page text: "
+                 + page.inner_text("body")[:300].replace("\n", " | "))
+        return
+
+    page.wait_for_timeout(5000)
+    log = ["CHECKOUT DIAGNOSTICS",
+           "Text: " + frame_text(frame)[:500].replace("\n", " | ")]
+    try:
+        btns = frame.locator("button, [role=button]").all_inner_texts()
+        log.append("Buttons: " + " / ".join(b.strip().replace("\n", " ") for b in btns[:30] if b.strip()))
+    except Exception:
+        pass
+
+    # If we're on a contact screen rather than the payment options, continue first
+    if frame.get_by_text(re.compile(r"\bUPI\b")).count() == 0:
+        click_text(frame, r"^\s*Continue\s*$")
+        page.wait_for_timeout(3000)
+
+    click_text(frame, r"\bUPI\b")
+    page.wait_for_timeout(3000)
+
+    if UPI_ID:
+        filled = False
+        for _ in range(2):
+            try:
+                frame.get_by_placeholder(re.compile(r"@|upi", re.I)).first.fill(UPI_ID, timeout=4000)
+                filled = True
+                break
+            except Exception:
+                click_text(frame, r"UPI ID|Add new UPI|Enter UPI")
+                page.wait_for_timeout(2000)
+        if filled:
+            click_text(frame, r"^\s*(Verify and Pay|Pay|Continue)")
+            page.wait_for_timeout(4000)
+            shot(page, "pay.png")
+            telegram_photo("pay.png", "UPI request sent. Approve it in your UPI app.")
+        else:
+            shot(page, "pay.png")
+            telegram_photo("pay.png", "Could not find the UPI ID field. See diagnostics.")
+    else:
+        click_text(frame, r"UPI QR|Show QR|QR code")
+        page.wait_for_timeout(3000)
+        shot(page, "pay.png")
+        telegram_photo("pay.png",
+                       "Save this image, then in PhonePe/GPay choose scan from gallery and pay. "
+                       f"Slots: {', '.join(picked)}")
+
+    telegram("\n".join(log))
+
+    # Keep the session open and watch for the result
+    deadline = time.time() + PAY_WAIT
+    while time.time() < deadline:
+        page.wait_for_timeout(3000)
+        ftxt = ""
+        fr = rz_frame(page, timeout=1)
+        if fr:
+            ftxt = frame_text(fr)
+        try:
+            ptxt = page.inner_text("body")
+        except Exception:
+            ptxt = ""
+        if re.search(r"payment (is )?successful|booking (is )?confirmed|registration (is )?(confirmed|successful)|thank you",
+                     ftxt + " " + ptxt, re.I) and "Proceed to Payment" not in ptxt[:2000] + ftxt:
+            page.screenshot(path="done.png")
+            telegram_photo("done.png", "Payment looks successful")
+            telegram("Payment looks successful for:\n" + "\n".join(picked))
+            return
+        if re.search(r"payment failed|transaction failed", ftxt, re.I):
+            shot(page, "done.png")
+            telegram_photo("done.png", "Payment failed")
+            telegram("Payment failed for:\n" + "\n".join(picked) + f"\nTry manually: {URL}")
+            return
+    page.screenshot(path="done.png")
+    telegram_photo("done.png", "Timed out waiting for payment")
+    telegram(f"Stopped waiting after {PAY_WAIT // 60} minutes. "
+             f"If you didn't pay, the slot may be released.\nBook manually: {URL}")
+
+
+# ---------- booking ----------
 def book_slots(browser, targets, all_names):
-    """Tick every target slot, fill the form once, submit.
-    Returns (picked, link, diagnostics_text)."""
+    """Tick every target slot, fill the form once, submit, then run the payment flow."""
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
-    net = []
-
-    def on_response(r):
-        try:
-            rt = r.request.resource_type
-            if rt not in ("xhr", "fetch", "document"):
-                return
-            entry = f"{r.status} {r.request.method} {r.url[:160]}"
-            if rt in ("xhr", "fetch"):
-                try:
-                    entry += "\n   -> " + r.text()[:300].replace("\n", " ")
-                except Exception:
-                    pass
-            net.append(entry)
-        except Exception:
-            pass
-
     try:
         load_page(page)
-        ctx.on("response", on_response)      # record only what happens after this point
 
         labels = page.locator("label:has(input[type=checkbox])")
         if labels.count() != len(all_names):
@@ -211,46 +300,16 @@ def book_slots(browser, targets, all_names):
         page.locator("input[type=email]").first.fill(EMAIL)
         page.locator("input[type=tel]").first.fill(MOBILE)
 
-        before = page.url
         page.get_by_role("button", name=re.compile(r"proceed to payment", re.I)).click()
-
-        link = grab_payment_url(ctx, page, before)
-        page.wait_for_timeout(4000)
-        page.screenshot(path="payment.png")
-
-        # ---- diagnostics: what did the site actually do? ----
-        try:
-            body = page.inner_text("body")[:400].replace("\n", " | ")
-        except Exception:
-            body = "(could not read page text)"
-        try:
-            upi = sorted(set(re.findall(r"upi://[^\"'\s<>]+", page.content())))
-        except Exception:
-            upi = []
-        diag = (
-            "DIAGNOSTICS\n"
-            f"Main page URL: {page.url}\n"
-            "Open tabs: " + ", ".join(pg.url for pg in ctx.pages) + "\n"
-            "Frames: " + ", ".join(f.url for f in page.frames if f.url) + "\n"
-            "UPI links: " + (", ".join(upi) if upi else "none") + "\n"
-            f"Page text: {body}\n\n"
-            "Requests after click:\n" + ("\n".join(net) if net else "none")
-        )
-        return picked, link, diag
+        telegram("Form submitted for:\n" + "\n".join(picked) + "\nOpening payment...")
+        pay_flow(page, picked)
     finally:
         ctx.close()
 
 
 def book_all(browser, targets, all_names):
     try:
-        picked, link, diag = book_slots(browser, targets, all_names)
-        if link:
-            telegram("Payment link for:\n" + "\n".join(picked) + f"\n\n{link}")
-        else:
-            telegram("Slots selected and form submitted for:\n" + "\n".join(picked)
-                     + "\n\nNo payment link found (probably a popup). Screenshot below.")
-        telegram_photo("payment.png", "Page after Proceed to Payment")
-        telegram(diag)
+        book_slots(browser, targets, all_names)
     except Exception as e:
         print("Booking failed:", e)
         try:
