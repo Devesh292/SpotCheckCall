@@ -28,6 +28,31 @@ TIME_FIND = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
+HIDE_AUTOMATION = """
+Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
+window.chrome = window.chrome || {runtime: {}};
+Object.defineProperty(navigator, 'languages', {get: () => ['en-IN', 'en']});
+"""
+
+VISIBLE_TEXT_JS = """
+() => {
+  const root = document.body || document.documentElement;
+  if (!root) return '';
+  const out = [];
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = w.nextNode())) {
+    const p = n.parentElement;
+    if (!p) continue;
+    const t = p.tagName;
+    if (t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT') continue;
+    const s = n.textContent.trim();
+    if (s) out.push(s);
+  }
+  return out.join(' | ');
+}
+"""
+
 
 # ---------- page loading ----------
 def load_page(page):
@@ -148,22 +173,40 @@ def telegram_photo(path, caption=""):
 
 
 # ---------- Razorpay checkout ----------
-def rz_frame(page, timeout=30):
-    """Find the Razorpay checkout iframe."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        for f in page.frames:
-            if "api.razorpay.com/v1/checkout" in (f.url or ""):
-                return f
-        page.wait_for_timeout(500)
-    return None
-
-
-def frame_text(frame):
+def vis_text(frame):
+    """Visible text of a frame, ignoring script/style content."""
     try:
-        return frame.locator("body").inner_text(timeout=3000)
+        return frame.evaluate(VISIBLE_TEXT_JS) or ""
     except Exception:
         return ""
+
+
+def rz_frames(page):
+    return [f for f in page.frames if "razorpay" in (f.url or "")]
+
+
+def best_rz_frame(page):
+    """The Razorpay frame with the most visible content, and its text."""
+    best, best_txt = None, ""
+    for f in rz_frames(page):
+        t = vis_text(f)
+        if best is None or len(t) > len(best_txt):
+            best, best_txt = f, t
+    return best, best_txt
+
+
+READY_RE = re.compile(r"UPI|Card|Netbanking|Wallet|Pay|Continue|Contact|Mobile|Phone|Email", re.I)
+
+
+def wait_checkout_ready(page, timeout=45):
+    """Wait until the checkout shows real, visible content."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        f, t = best_rz_frame(page)
+        if f is not None and len(t) > 40 and READY_RE.search(t):
+            return f, t
+        page.wait_for_timeout(1500)
+    return best_rz_frame(page)
 
 
 def click_text(frame, pattern, timeout=3000):
@@ -182,22 +225,32 @@ def shot(page, path):
         page.screenshot(path=path)
 
 
+def frames_report(page):
+    lines = []
+    for f in page.frames:
+        u = (f.url or "").split("?")[0][:90]
+        t = vis_text(f)[:200]
+        lines.append(f"- {u}\n  text: {t or '(none)'}")
+    return "FRAMES\n" + "\n".join(lines)
+
+
 def pay_flow(page, picked):
     """Drive the Razorpay popup to UPI, notify you, and wait for the result."""
-    frame = rz_frame(page)
-    if not frame:
-        page.screenshot(path="pay.png")
-        telegram_photo("pay.png", "Razorpay checkout did not open")
-        telegram("Razorpay checkout did not open. Page text: "
-                 + page.inner_text("body")[:300].replace("\n", " | "))
+    frame, text = wait_checkout_ready(page)
+
+    # Always send what the checkout looks like right now
+    page.screenshot(path="state.png")
+    telegram_photo("state.png", "Checkout state")
+    telegram(frames_report(page))
+
+    if frame is None or not (len(text) > 40 and READY_RE.search(text)):
+        telegram("Checkout did not render usable content. Check the screenshot and FRAMES above.\n"
+                 f"Book manually: {URL}")
         return
 
-    page.wait_for_timeout(5000)
-    log = ["CHECKOUT DIAGNOSTICS",
-           "Text: " + frame_text(frame)[:500].replace("\n", " | ")]
     try:
         btns = frame.locator("button, [role=button]").all_inner_texts()
-        log.append("Buttons: " + " / ".join(b.strip().replace("\n", " ") for b in btns[:30] if b.strip()))
+        telegram("Buttons: " + " / ".join(b.strip().replace("\n", " ") for b in btns[:30] if b.strip()))
     except Exception:
         pass
 
@@ -226,7 +279,7 @@ def pay_flow(page, picked):
             telegram_photo("pay.png", "UPI request sent. Approve it in your UPI app.")
         else:
             shot(page, "pay.png")
-            telegram_photo("pay.png", "Could not find the UPI ID field. See diagnostics.")
+            telegram_photo("pay.png", "Could not find the UPI ID field. See FRAMES above.")
     else:
         click_text(frame, r"UPI QR|Show QR|QR code")
         page.wait_for_timeout(3000)
@@ -235,16 +288,11 @@ def pay_flow(page, picked):
                        "Save this image, then in PhonePe/GPay choose scan from gallery and pay. "
                        f"Slots: {', '.join(picked)}")
 
-    telegram("\n".join(log))
-
     # Keep the session open and watch for the result
     deadline = time.time() + PAY_WAIT
     while time.time() < deadline:
         page.wait_for_timeout(3000)
-        ftxt = ""
-        fr = rz_frame(page, timeout=1)
-        if fr:
-            ftxt = frame_text(fr)
+        f, ftxt = best_rz_frame(page)
         try:
             ptxt = page.inner_text("body")
         except Exception:
@@ -269,7 +317,9 @@ def pay_flow(page, picked):
 # ---------- booking ----------
 def book_slots(browser, targets, all_names):
     """Tick every target slot, fill the form once, submit, then run the payment flow."""
-    ctx = browser.new_context(user_agent=UA)
+    ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
+                              viewport={"width": 1280, "height": 900})
+    ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
     try:
         load_page(page)
@@ -334,7 +384,7 @@ def main():
 
     end = time.time() + RUN_MINUTES * 60
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(args=["--disable-blink-features=AutomationControlled"])
 
         if os.environ.get("TEST_BOOK") == "true":
             print("TEST_BOOK: booking the first open slot, ignoring the time window")
