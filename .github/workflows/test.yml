@@ -10,6 +10,8 @@ on:
           - booking-test
 jobs:
   test:
+    # Without a mode, check.py would start the 340-minute monitoring loop
+    if: ${{ inputs.mode != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -21,7 +23,15 @@ jobs:
         run: sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
       - run: pip install playwright
       - run: playwright install --with-deps chromium
-      - run: python "check.py"
+      - name: Run check.py
+        timeout-minutes: 4
+        run: python -u check.py
         env:
+          PYTHONUNBUFFERED: "1"
           TEST: ${{ inputs.mode == 'alert-test' && 'true' || 'false' }}
           TEST_BOOK: ${{ inputs.mode == 'booking-test' && 'true' || 'false' }}
+          BOOK_NAME: ${{ secrets.BOOK_NAME }}
+          BOOK_EMAIL: ${{ secrets.BOOK_EMAIL }}
+          BOOK_MOBILE: ${{ secrets.BOOK_MOBILE }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
