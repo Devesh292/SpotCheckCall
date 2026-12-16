@@ -1,23 +1,30 @@
-import json, os, re, time, urllib.parse, urllib.request
+import json, os, re, sys, threading, time, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
+
+# Show prints in the CI log immediately instead of buffering them
+try:
+    sys.stdout.reconfigure(line_buffering=True)
+except Exception:
+    pass
 
 URL = "https://www.micheck123.com/book"
 STATE = "state.json"
 RUN_MINUTES = 340      # how long one job keeps checking
 INTERVAL = 60          # seconds between checks
-USER = "deveshsalke"
+USER = os.environ.get("CALL_USER") or "deveshsalke"
 MAX_SPOKEN = 3         # max slots read out in the voice message
+CALL_HARD_LIMIT = 75   # seconds; the voice call can never block the run longer than this
 
 # Booking window, 24h clock, both ends inclusive: 6:30 PM to 9:30 PM
 WIN_START = 18 * 60 + 30
 WIN_END = 21 * 60 + 30
 
-# Hardcoded for testing. Environment variables / secrets override these if set.
-NAME = os.environ.get("BOOK_NAME") or "Devesh Salke"
-EMAIL = os.environ.get("BOOK_EMAIL") or "salkedevesh@gmail.com"
-MOBILE = os.environ.get("BOOK_MOBILE") or "8369668005"
-TG_TOKEN = os.environ.get("TG_TOKEN") or "9233680121:AAF1atm9m3gVylTUhqEY6lsT7y9ym4rtxVQ"
-TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
+# Secrets / personal details: set these as GitHub Secrets, never hardcode them.
+NAME = os.environ.get("BOOK_NAME", "")
+EMAIL = os.environ.get("BOOK_EMAIL", "")
+MOBILE = os.environ.get("BOOK_MOBILE", "")
+TG_TOKEN = os.environ.get("TG_TOKEN", "")
+TG_CHAT = os.environ.get("TG_CHAT", "")
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
@@ -31,7 +38,8 @@ def fetch_text(browser):
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
     try:
-        page.goto(URL, wait_until="networkidle", timeout=60000)
+        # "networkidle" can hang forever on pages with polling/analytics
+        page.goto(URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector(r"text=/\d{1,2}:\d{2}\s*[AP]M/i", timeout=60000)
         return page.inner_text("body")
     finally:
@@ -84,14 +92,27 @@ def build_message(slots_open):
 
 
 def call(slots_open):
+    """Place the voice call. Never blocks longer than CALL_HARD_LIMIT and never raises."""
     msg = build_message(slots_open)
     print("Voice message:", msg)
     url = ("https://api.callmebot.com/start.php?user=@" + USER
            + "&text=" + urllib.parse.quote_plus(msg)
            + "&lang=en-US-Standard-B&rpt=1&timeout=30")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=90) as r:
-        print(f"Call to @{USER}:", r.status, r.read().decode(errors="ignore")[:300])
+
+    def _do():
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                print(f"Call to @{USER}:", r.status, r.read().decode(errors="ignore")[:300])
+        except Exception as e:
+            print("Call failed:", e)
+
+    # urlopen's timeout only limits idle socket time, so enforce a total limit via a thread
+    t = threading.Thread(target=_do, daemon=True)
+    t.start()
+    t.join(CALL_HARD_LIMIT)
+    if t.is_alive():
+        print(f"Call request still pending after {CALL_HARD_LIMIT}s, moving on")
 
 
 def telegram(text):
@@ -114,7 +135,9 @@ def telegram_photo(path, caption=""):
         body += (f"--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
     body += (f"--{b}\r\nContent-Disposition: form-data; name=\"photo\"; "
              f"filename=\"payment.png\"\r\nContent-Type: image/png\r\n\r\n").encode()
-    body += open(path, "rb").read() + f"\r\n--{b}--\r\n".encode()
+    with open(path, "rb") as f:
+        body += f.read()
+    body += f"\r\n--{b}--\r\n".encode()
     req = urllib.request.Request(
         f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto", data=body,
         headers={"Content-Type": f"multipart/form-data; boundary={b}"})
@@ -139,10 +162,13 @@ def grab_payment_url(ctx, page, before):
 
 def book_slots(browser, targets, all_names):
     """Tick every target slot, fill the form once, submit, and return (picked, link)."""
+    if not (NAME and EMAIL and MOBILE):
+        raise RuntimeError("BOOK_NAME / BOOK_EMAIL / BOOK_MOBILE are not set")
+
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
     try:
-        page.goto(URL, wait_until="networkidle", timeout=60000)
+        page.goto(URL, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_selector(r"text=/\d{1,2}:\d{2}\s*[AP]M/i", timeout=60000)
 
         labels = page.locator("label:has(input[type=checkbox])")
@@ -204,7 +230,11 @@ def main():
     if os.environ.get("TEST") == "true":
         print("TEST MODE: forcing a call and a Telegram message")
         call(["Monday 6:30 PM", "Tuesday 7:30 PM"])
-        telegram("Test message from slot checker")
+        try:
+            telegram("Test message from slot checker")
+        except Exception as e:
+            print("Telegram failed:", e)
+        print("TEST MODE done")
         return
 
     try:
@@ -243,10 +273,7 @@ def main():
                     prev = available
                     json.dump(sorted(prev), open(STATE, "w"))
                     if targets:
-                        try:
-                            call(targets)
-                        except Exception as e:
-                            print("Call failed:", e)
+                        call(targets)
                         book_all(browser, targets, list(slots))
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), "Check failed:", e)
