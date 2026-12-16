@@ -5,6 +5,8 @@ URL = "https://www.micheck123.com/book"
 STATE = "state.json"
 RUN_MINUTES = 340      # how long one job keeps checking
 INTERVAL = 60          # seconds between checks
+USER = "deveshsalke"
+MAX_SPOKEN = 3         # max slots read out in the voice message
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -41,28 +43,32 @@ def parse(text):
     return slots
 
 
-def call():
-    users = ["deveshsalke", "Pratikshit1997"]
-    ok = 0
-    for user in users:
-        url = ("https://api.callmebot.com/start.php?user=@" + user
-               + "&text=" + urllib.parse.quote_plus("Slots are available now")
-               + "&lang=en-US-Standard-B&rpt=2&timeout=30")
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            with urllib.request.urlopen(req, timeout=90) as r:
-                print(f"Call to @{user}:", r.status, r.read().decode(errors="ignore")[:300])
-            ok += 1
-        except Exception as e:
-            print(f"Call to @{user} failed:", e)
-    if ok == 0:
-        raise RuntimeError("All calls failed")
+def build_message(slots_open):
+    if not slots_open:
+        return "Spots are available now"
+    shown = slots_open[:MAX_SPOKEN]
+    extra = len(slots_open) - len(shown)
+    msg = "Spots are available now: " + ", ".join(shown)
+    if extra > 0:
+        msg += f" and {extra} more"
+    return msg
+
+
+def call(slots_open):
+    msg = build_message(slots_open)
+    print("Voice message:", msg)
+    url = ("https://api.callmebot.com/start.php?user=@" + USER
+           + "&text=" + urllib.parse.quote_plus(msg)
+           + "&lang=en-US-Standard-B&rpt=2&timeout=30")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        print(f"Call to @{USER}:", r.status, r.read().decode(errors="ignore")[:300])
 
 
 def main():
     if os.environ.get("TEST") == "true":
         print("TEST MODE: forcing a call")
-        call()
+        call(["Monday 9:00 AM", "Tuesday 10:30 AM"])
 
     try:
         prev = set(json.load(open(STATE)))
@@ -84,7 +90,7 @@ def main():
                     print(time.strftime("%H:%M:%S"),
                           f"{len(available)} open of {len(slots)}; new: {new or 'none'}")
                     if new:
-                        call()          # if this fails, prev is not updated, so it retries
+                        call(new)       # only newly opened slots; if this fails, prev is not updated, so it retries
                     prev = available
                     json.dump(sorted(prev), open(STATE, "w"))
             except Exception as e:
