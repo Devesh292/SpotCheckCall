@@ -10,13 +10,15 @@ on:
           - booking-test
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Remove broken Microsoft apt repo
+        run: sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
       - run: pip install playwright
       - run: playwright install --with-deps chromium
       - run: python "spot check.py"
