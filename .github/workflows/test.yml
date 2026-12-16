@@ -21,7 +21,7 @@ jobs:
         run: sudo rm -f /etc/apt/sources.list.d/*microsoft* /etc/apt/sources.list.d/*azure*
       - run: pip install playwright
       - run: playwright install --with-deps chromium
-      - run: python "spot check.py"
+      - run: python "check.py"
         env:
           TEST: ${{ inputs.mode == 'alert-test' && 'true' || 'false' }}
           TEST_BOOK: ${{ inputs.mode == 'booking-test' && 'true' || 'false' }}
