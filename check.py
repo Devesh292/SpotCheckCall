@@ -205,6 +205,7 @@ def main():
         print("TEST MODE: forcing a call and a Telegram message")
         call(["Monday 6:30 PM", "Tuesday 7:30 PM"])
         telegram("Test message from slot checker")
+        return
 
     try:
         prev = set(json.load(open(STATE)))
@@ -223,6 +224,8 @@ def main():
                 book_all(browser, open_now[:1], list(slots))
             else:
                 print("No open slot to test with")
+            browser.close()
+            return
 
         while True:
             started = time.time()
