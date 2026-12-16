@@ -5,13 +5,12 @@ on:
       mode:
         description: "What to test"
         type: choice
+        default: alert-test
         options:
           - alert-test
           - booking-test
 jobs:
   test:
-    # Without a mode, check.py would start the 340-minute monitoring loop
-    if: ${{ inputs.mode != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
