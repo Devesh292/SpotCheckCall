@@ -117,11 +117,14 @@ def telegram(text):
     if not (TG_TOKEN and TG_CHAT):
         print("Telegram not configured:", text)
         return
-    data = urllib.parse.urlencode({"chat_id": TG_CHAT, "text": text}).encode()
-    req = urllib.request.Request(
-        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=data)
-    with urllib.request.urlopen(req, timeout=30) as r:
-        print("Telegram:", r.status)
+    for i in range(0, len(text), 3800):          # Telegram limit is 4096 chars
+        data = urllib.parse.urlencode(
+            {"chat_id": TG_CHAT, "text": text[i:i + 3800],
+             "disable_web_page_preview": "true"}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data=data)
+        with urllib.request.urlopen(req, timeout=30) as r:
+            print("Telegram:", r.status)
 
 
 def telegram_photo(path, caption=""):
@@ -157,11 +160,30 @@ def grab_payment_url(ctx, page, before):
 
 
 def book_slots(browser, targets, all_names):
-    """Tick every target slot, fill the form once, submit, and return (picked, link)."""
+    """Tick every target slot, fill the form once, submit.
+    Returns (picked, link, diagnostics_text)."""
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
+    net = []
+
+    def on_response(r):
+        try:
+            rt = r.request.resource_type
+            if rt not in ("xhr", "fetch", "document"):
+                return
+            entry = f"{r.status} {r.request.method} {r.url[:160]}"
+            if rt in ("xhr", "fetch"):
+                try:
+                    entry += "\n   -> " + r.text()[:300].replace("\n", " ")
+                except Exception:
+                    pass
+            net.append(entry)
+        except Exception:
+            pass
+
     try:
         load_page(page)
+        ctx.on("response", on_response)      # record only what happens after this point
 
         labels = page.locator("label:has(input[type=checkbox])")
         if labels.count() != len(all_names):
@@ -193,22 +215,42 @@ def book_slots(browser, targets, all_names):
         page.get_by_role("button", name=re.compile(r"proceed to payment", re.I)).click()
 
         link = grab_payment_url(ctx, page, before)
-        page.wait_for_timeout(2000)
+        page.wait_for_timeout(4000)
         page.screenshot(path="payment.png")
-        return picked, link
+
+        # ---- diagnostics: what did the site actually do? ----
+        try:
+            body = page.inner_text("body")[:400].replace("\n", " | ")
+        except Exception:
+            body = "(could not read page text)"
+        try:
+            upi = sorted(set(re.findall(r"upi://[^\"'\s<>]+", page.content())))
+        except Exception:
+            upi = []
+        diag = (
+            "DIAGNOSTICS\n"
+            f"Main page URL: {page.url}\n"
+            "Open tabs: " + ", ".join(pg.url for pg in ctx.pages) + "\n"
+            "Frames: " + ", ".join(f.url for f in page.frames if f.url) + "\n"
+            "UPI links: " + (", ".join(upi) if upi else "none") + "\n"
+            f"Page text: {body}\n\n"
+            "Requests after click:\n" + ("\n".join(net) if net else "none")
+        )
+        return picked, link, diag
     finally:
         ctx.close()
 
 
 def book_all(browser, targets, all_names):
     try:
-        picked, link = book_slots(browser, targets, all_names)
+        picked, link, diag = book_slots(browser, targets, all_names)
         if link:
             telegram("Payment link for:\n" + "\n".join(picked) + f"\n\n{link}")
         else:
             telegram("Slots selected and form submitted for:\n" + "\n".join(picked)
                      + "\n\nNo payment link found (probably a popup). Screenshot below.")
         telegram_photo("payment.png", "Page after Proceed to Payment")
+        telegram(diag)
     except Exception as e:
         print("Booking failed:", e)
         try:
