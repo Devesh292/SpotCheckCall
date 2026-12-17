@@ -2,12 +2,13 @@ import atexit, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib
 from playwright.sync_api import sync_playwright
 
 URL = "https://www.micheck123.com/book"
+SPOTS_API = "https://micheck123.com/api/spots/"
 STATE = "state.json"
 RUN_MINUTES = 340      # how long one job keeps checking
 INTERVAL = 60          # seconds between checks
 USER = "deveshsalke"
 MAX_SPOKEN = 3         # max slots read out in the voice message
-PAY_WAIT = 90 if os.environ.get("TEST_BOOK") == "true" else 480   # seconds to hold the payment session
+PAY_WAIT = 120 if os.environ.get("TEST_BOOK") == "true" else 480   # seconds to hold the payment session
 
 # Booking window, 24h clock, both ends inclusive: 6:30 PM to 9:30 PM
 WIN_START = 18 * 60 + 30
@@ -192,6 +193,75 @@ def fetch_slots(browser):
         ctx.close()
 
 
+# ---------- the site's own spot counts (used to check the hold) ----------
+def fmt_time(t):
+    """'17:00:00' -> '5:00 PM'"""
+    try:
+        h, m = int(t[0:2]), int(t[3:5])
+    except Exception:
+        return str(t)
+    return f"{(h % 12) or 12}:{m:02d} {'PM' if h >= 12 else 'AM'}"
+
+
+def parse_spots(txt):
+    try:
+        data = json.loads(txt)
+    except Exception:
+        return None
+    if isinstance(data, dict):
+        data = data.get("results") or data.get("spots") or data.get("data") or []
+    return data if isinstance(data, list) else None
+
+
+def spots_snapshot(req):
+    """Read the spot list straight from the site's API. `req` is page.request or ctx.request."""
+    try:
+        resp = req.get(SPOTS_API, timeout=30000,
+                       headers={"Accept": "application/json",
+                                "Origin": "https://www.micheck123.com",
+                                "Referer": URL})
+        return parse_spots(resp.text())
+    except Exception as e:
+        print("Spots snapshot failed:", str(e)[:100])
+        return None
+
+
+def spot_matches(name, e):
+    day = str(e.get("show_label", "")).lower()
+    t = fmt_time(str(e.get("time", "")))
+    return (name.lower().startswith(day)
+            and re.search(r"(?<!\d)" + re.escape(t) + r"(?!\d)", name) is not None)
+
+
+def snap_for(snapshot, picked):
+    """Match the slots we booked to entries in the site's spot list."""
+    out = {}
+    for e in snapshot or []:
+        if not isinstance(e, dict):
+            continue
+        for name in picked:
+            if name not in out and spot_matches(name, e):
+                out[name] = (e.get("spots_remaining"), e.get("max_slots"), e.get("is_full"))
+    return out
+
+
+def hold_lines(before, after, picked):
+    """Compare spot counts before and after. Returns (lines, all_held)."""
+    b, a = snap_for(before, picked), snap_for(after, picked)
+    lines, all_held = [], True
+    for name in picked:
+        if name in b and name in a:
+            rb, ra = b[name][0], a[name][0]
+            held = rb is not None and ra is not None and ra < rb
+            all_held = all_held and held
+            lines.append(f"{name}\n  remaining {rb} -> {ra} (max {a[name][1]}) => "
+                         f"{'HELD' if held else 'NOT HELD'}")
+        else:
+            all_held = False
+            lines.append(f"{name}: not found in the site's spot list")
+    return lines, all_held
+
+
 # ---------- time window ----------
 def slot_minutes(name):
     m = TIME_FIND.search(name)
@@ -361,10 +431,13 @@ def attach_sniffers(ctx, page, info):
                 if rt in ("xhr", "fetch") and (r.request.method != "GET" or "_rsc" not in u):
                     body = ""
                     try:
-                        body = short(r.text())
+                        body = short(r.text(), 1500 if "pre-booking" in u else 300)
                     except Exception:
                         pass
-                    info["site"].append(f"{r.status} {r.request.method} {u.split('?')[0][-60:]} -> {body}")
+                    path = u.split("?")[0].split("micheck123.com")[-1]
+                    info["site"].append(f"{r.status} {r.request.method} {path} -> {body}")
+                    if r.request.method != "GET":
+                        info["writes"].append((r.status, r.request.method, path, body))
                 return
             if "razorpay" not in u:
                 return
@@ -423,8 +496,8 @@ def send_upi_qr(links, picked):
     return sent > 0
 
 
-def pay_flow(page, picked, info):
-    """Open the Razorpay checkout, get you a QR, and wait for the result."""
+def pay_flow(page, picked, info, before):
+    """Open the Razorpay checkout, send you a QR, hold the session, and report the hold status."""
     frame, text = wait_checkout_ready(page)
     ready = frame is not None and len(text) > 40 and bool(READY_RE.search(text))
 
@@ -445,6 +518,15 @@ def pay_flow(page, picked, info):
     telegram("SITE API CALLS\n" + ("\n".join(info["site"][:15]) or "none")
              + "\n\nRAZORPAY API CALLS\n" + ("\n".join(info["log"][:25]) or "none")
              + "\n\nCONSOLE\n" + ("\n".join(info["console"]) or "none"))
+
+    # Is the spot actually held on the site right now?
+    after = spots_snapshot(page.request)
+    if after is None:
+        was_held = None
+        telegram("HOLD CHECK: could not read the site's spot list.")
+    else:
+        lines, was_held = hold_lines(before, after, picked)
+        telegram("HOLD CHECK (checkout open)\n" + "\n".join(lines))
 
     qr_sent = False
     if info["upi"]:
@@ -471,10 +553,33 @@ def pay_flow(page, picked, info):
                  f"Check the diagnostics above.\nBook manually: {URL}")
         return
 
-    # Keep the session open (this keeps any slot hold active) and watch for the result
-    deadline = time.time() + PAY_WAIT
+    # Keep the session open (pay while this is running) and watch for the result
+    started_wait = time.time()
+    deadline = started_wait + PAY_WAIT
+    last_check = time.time()
+    seen = len(info["writes"])
     while time.time() < deadline:
         page.wait_for_timeout(3000)
+
+        # Anything the site itself does while we wait (payment verification, cancellation, ...)
+        for st, mth, path, body in info["writes"][seen:]:
+            telegram(f"Site call: {st} {mth} {path}\n{body[:300]}")
+            if st in (200, 201) and re.search(r"verify|confirm|capture|success", path.lower()):
+                telegram("The site confirmed the payment for:\n" + "\n".join(picked))
+                return
+        seen = len(info["writes"])
+
+        # Is the hold still there?
+        if time.time() - last_check >= 30:
+            last_check = time.time()
+            now = spots_snapshot(page.request)
+            if now is not None and was_held:
+                lines, still = hold_lines(before, now, picked)
+                if not still:
+                    was_held = False
+                    telegram(f"HOLD RELEASED after {int(time.time() - started_wait)}s\n"
+                             + "\n".join(lines))
+
         f, ftxt = best_rz_frame(page)
         try:
             ptxt = page.inner_text("body")
@@ -493,18 +598,19 @@ def pay_flow(page, picked, info):
             return
     page.screenshot(path="done.png")
     telegram_photo("done.png", "Timed out waiting for payment")
-    telegram(f"Stopped waiting after {PAY_WAIT // 60 or 1} minute(s). "
+    telegram(f"Stopped waiting after {PAY_WAIT}s. "
              f"If you didn't pay, the slot may be released.\nBook manually: {URL}")
 
 
 # ---------- booking ----------
 def book_slots(browser, targets):
-    """Tick every target slot, fill the form once, submit, open Razorpay, then run the payment flow."""
+    """Tick every target slot, fill the form once, submit, open Razorpay, then run the payment flow.
+    Returns (picked, spot counts from before the hold)."""
     ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
-    info = {"log": [], "site": [], "upi": [], "console": [], "static": 0}
+    info = {"log": [], "site": [], "writes": [], "upi": [], "console": [], "static": 0}
     try:
         load_page(page)
         attach_sniffers(ctx, page, info)
@@ -512,6 +618,7 @@ def book_slots(browser, targets):
         # Fresh read of the page we are about to click, so positions always match
         slots, order = read_slots(page)
         labels = page.locator("label:has(input[type=checkbox])")
+        before = spots_snapshot(page.request)      # spot counts before we hold anything
 
         picked = []
         for name in targets:
@@ -549,14 +656,15 @@ def book_slots(browser, targets):
             telegram("Could not find or click the 'Pay with Razorpay' button: "
                      + str(e).splitlines()[0])
 
-        pay_flow(page, picked, info)
+        pay_flow(page, picked, info, before)
+        return picked, before
     finally:
         ctx.close()
 
 
 def book_all(browser, targets):
     try:
-        book_slots(browser, targets)
+        picked, before = book_slots(browser, targets)
     except Exception as e:
         print("Booking failed:", e)
         try:
@@ -564,6 +672,25 @@ def book_all(browser, targets):
                      f"Slots: {', '.join(targets)}\nBook manually: {URL}")
         except Exception as e2:
             print("Telegram failed:", e2)
+        return
+
+    # Test mode only: does the hold survive after the script's browser session closes?
+    if os.environ.get("TEST_BOOK") == "true":
+        try:
+            time.sleep(5)
+            ctx = browser.new_context(user_agent=UA)
+            try:
+                after = spots_snapshot(ctx.request)
+            finally:
+                ctx.close()
+            if after is None:
+                telegram("HOLD CHECK (after the session closed): could not read the site's spot list.")
+            else:
+                lines, _ = hold_lines(before, after, picked)
+                telegram("HOLD CHECK (after the script closed its session)\n" + "\n".join(lines)
+                         + "\n\nNote: if you paid during the test, HELD here just means the spot is booked.")
+        except Exception as e:
+            print("Final hold check failed:", e)
 
 
 # ---------- main ----------
