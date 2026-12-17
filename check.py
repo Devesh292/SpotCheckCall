@@ -331,7 +331,7 @@ def iframe_info(page):
 
 
 def main_page_state(page):
-    """What the booking page itself says after clicking Proceed to Payment."""
+    """What the booking page itself says after the clicks."""
     out = []
     try:
         out.append("Razorpay object on page: " + str(page.evaluate("typeof window.Razorpay")))
@@ -442,7 +442,7 @@ def pay_flow(page, picked, info):
              f"Static files loaded: {info['static']}\n"
              f"Text found in checkout: {len(text)} chars\n"
              f"{main_page_state(page)}")
-    telegram("SITE API CALLS (after form submit)\n" + ("\n".join(info["site"][:15]) or "none")
+    telegram("SITE API CALLS\n" + ("\n".join(info["site"][:15]) or "none")
              + "\n\nRAZORPAY API CALLS\n" + ("\n".join(info["log"][:25]) or "none")
              + "\n\nCONSOLE\n" + ("\n".join(info["console"]) or "none"))
 
@@ -499,7 +499,7 @@ def pay_flow(page, picked, info):
 
 # ---------- booking ----------
 def book_slots(browser, targets):
-    """Tick every target slot, fill the form once, submit, then run the payment flow."""
+    """Tick every target slot, fill the form once, submit, open Razorpay, then run the payment flow."""
     ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
@@ -535,7 +535,20 @@ def book_slots(browser, targets):
         page.locator("input[type=tel]").first.fill(MOBILE)
 
         page.get_by_role("button", name=re.compile(r"proceed to payment", re.I)).click()
-        telegram("Form submitted for:\n" + "\n".join(picked) + "\nOpening payment...")
+        telegram("Form submitted for:\n" + "\n".join(picked) + "\nLooking for the Razorpay pay button...")
+
+        # Step 2: the site shows a "Pay Rs.X with Razorpay" button that opens the popup.
+        # The pattern can't match "Cancel Payment".
+        pay_btn = page.get_by_role("button", name=re.compile(r"^\s*Pay\b.*Razorpay", re.I)).first
+        try:
+            pay_btn.wait_for(state="visible", timeout=30000)
+            label = " ".join(pay_btn.inner_text().split())
+            pay_btn.click()
+            telegram(f"Clicked: {label}\nOpening checkout...")
+        except Exception as e:
+            telegram("Could not find or click the 'Pay with Razorpay' button: "
+                     + str(e).splitlines()[0])
+
         pay_flow(page, picked, info)
     finally:
         ctx.close()
