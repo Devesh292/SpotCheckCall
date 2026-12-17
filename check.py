@@ -20,8 +20,6 @@ MOBILE = os.environ.get("BOOK_MOBILE") or "8369668005"
 TG_TOKEN = os.environ.get("TG_TOKEN") or "9233680121:AAF1atm9m3gVylTUhqEY6lsT7y9ym4rtxVQ"
 TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
 
-DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
 TIME_FIND = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
@@ -51,6 +49,40 @@ VISIBLE_TEXT_JS = """
 }
 """
 
+# Reads every slot checkbox in page order, with the day heading it sits under.
+SLOTS_JS = """
+() => {
+  const days = ['monday','tuesday','wednesday','thursday','friday','saturday','sunday'];
+  const labels = Array.from(document.querySelectorAll('label'))
+    .filter(l => l.querySelector('input[type=checkbox]'));
+  const heads = Array.from(document.querySelectorAll('*')).filter(e => {
+    if (e.children.length !== 0) return false;
+    const t = (e.textContent || '').trim().toLowerCase();
+    return t.length > 0 && t.length < 30 && days.some(d => t.startsWith(d));
+  });
+  const all = [];
+  labels.forEach((el, i) => all.push({el: el, kind: 'slot', i: i}));
+  heads.forEach(el => all.push({el: el, kind: 'day'}));
+  all.sort((a, b) =>
+    (a.el.compareDocumentPosition(b.el) & Node.DOCUMENT_POSITION_FOLLOWING) ? -1 : 1);
+  let day = null;
+  const out = [];
+  all.forEach(x => {
+    if (x.kind === 'day') { day = x.el.textContent.trim(); }
+    else {
+      const box = x.el.querySelector('input[type=checkbox]');
+      out.push({
+        day: day,
+        text: (x.el.innerText || '').replace(/\\s+/g, ' ').trim(),
+        disabled: !!(box && box.disabled),
+        index: x.i
+      });
+    }
+  });
+  return out;
+}
+"""
+
 
 # ---------- page loading ----------
 def load_page(page):
@@ -72,34 +104,33 @@ def load_page(page):
     raise last
 
 
-# ---------- scraping ----------
-def fetch_text(browser):
+# ---------- reading slots ----------
+def read_slots(page):
+    """Returns (slots, order): slots[name] = True if open, order[name] = checkbox position."""
+    rows = page.evaluate(SLOTS_JS)
+    slots, order = {}, {}
+    for r in rows:
+        text = r["text"]
+        name = re.sub(r"spots full", "", text, flags=re.I)
+        name = re.sub(r"\s+", " ", name).strip()
+        key = f"{r['day']} {name}" if r["day"] else name
+        base, n = key, 2
+        while key in slots:                      # keep duplicates distinct
+            key = f"{base} #{n}"
+            n += 1
+        slots[key] = not (r["disabled"] or "spots full" in text.lower())
+        order[key] = r["index"]
+    return slots, order
+
+
+def fetch_slots(browser):
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
     try:
         load_page(page)
-        return page.inner_text("body")
+        return read_slots(page)[0]
     finally:
         ctx.close()
-
-
-def parse(text):
-    slots, day, cur = {}, None, None
-    for line in (l.strip(" *\t") for l in text.splitlines()):
-        if not line:
-            continue
-        if line.startswith("Total"):
-            break
-        if line.startswith(DAYS) and len(line) < 30:
-            day, cur = line, None
-            continue
-        if TIME_RE.match(line):
-            name = re.sub(r"spots full", "", line, flags=re.I).strip()
-            cur = f"{day} {name}"
-            slots[cur] = "spots full" not in line.lower()   # True = available
-        elif cur and "spots full" in line.lower():
-            slots[cur] = False
-    return slots
 
 
 # ---------- time window ----------
@@ -344,7 +375,7 @@ def pay_flow(page, picked, info):
 
 
 # ---------- booking ----------
-def book_slots(browser, targets, all_names):
+def book_slots(browser, targets):
     """Tick every target slot, fill the form once, submit, then run the payment flow."""
     ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
                               viewport={"width": 1280, "height": 900})
@@ -355,21 +386,20 @@ def book_slots(browser, targets, all_names):
         load_page(page)
         attach_sniffers(ctx, page, info)
 
+        # Fresh read of the page we are about to click, so positions always match
+        slots, order = read_slots(page)
         labels = page.locator("label:has(input[type=checkbox])")
-        if labels.count() != len(all_names):
-            raise RuntimeError(f"Slot count mismatch: page {labels.count()} vs parsed {len(all_names)}")
 
         picked = []
         for name in targets:
-            lab = labels.nth(all_names.index(name))
-            want = TIME_FIND.search(name).group().replace(" ", "").lower()
-            if want not in lab.inner_text().replace(" ", "").lower():
-                print("Skipping, label mismatch:", name)
+            if name not in order:
+                print("Skipping, slot not on page anymore:", name)
                 continue
-            box = lab.locator("input[type=checkbox]")
-            if box.is_disabled():
+            if not slots[name]:
                 print("Skipping, already full:", name)
                 continue
+            lab = labels.nth(order[name])
+            box = lab.locator("input[type=checkbox]")
             lab.click(timeout=5000)
             if box.is_checked():
                 picked.append(name)
@@ -388,9 +418,9 @@ def book_slots(browser, targets, all_names):
         ctx.close()
 
 
-def book_all(browser, targets, all_names):
+def book_all(browser, targets):
     try:
-        book_slots(browser, targets, all_names)
+        book_slots(browser, targets)
     except Exception as e:
         print("Booking failed:", e)
         try:
@@ -425,10 +455,11 @@ def main():
         if os.environ.get("TEST_BOOK") == "true":
             print("TEST_BOOK: booking the first open slot, ignoring the time window")
             try:
-                slots = parse(fetch_text(browser))
+                slots = fetch_slots(browser)
                 open_now = [k for k, v in slots.items() if v]
+                print(f"{len(open_now)} open of {len(slots)}")
                 if open_now:
-                    book_all(browser, open_now[:1], list(slots))
+                    book_all(browser, open_now[:1])
                 else:
                     print("No open slot to test with")
                     telegram("Booking test: no open slot right now.")
@@ -441,9 +472,9 @@ def main():
         while True:
             started = time.time()
             try:
-                slots = parse(fetch_text(browser))
+                slots = fetch_slots(browser)
                 if not slots:
-                    print(time.strftime("%H:%M:%S"), "No slots parsed")
+                    print(time.strftime("%H:%M:%S"), "No slots found")
                 else:
                     available = {k for k, v in slots.items() if v}
                     new = sorted(available - prev)
@@ -458,7 +489,7 @@ def main():
                             call(targets)
                         except Exception as e:
                             print("Call failed:", e)
-                        book_all(browser, targets, list(slots))
+                        book_all(browser, targets)
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), "Check failed:", str(e).splitlines()[0])
             if time.time() + INTERVAL > end:
