@@ -19,8 +19,6 @@ EMAIL = os.environ.get("BOOK_EMAIL") or "salkedevesh@gmail.com"
 MOBILE = os.environ.get("BOOK_MOBILE") or "8369668005"
 TG_TOKEN = os.environ.get("TG_TOKEN") or "9233680121:AAF1atm9m3gVylTUhqEY6lsT7y9ym4rtxVQ"
 TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
-# UPI ID for the payment request. Set to "" to get a UPI QR screenshot instead.
-UPI_ID = os.environ.get("UPI_ID") or "8369668005@upi"
 
 DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 TIME_RE = re.compile(r"^\d{1,2}:\d{2}\s*[AP]M", re.I)
@@ -234,61 +232,92 @@ def frames_report(page):
     return "FRAMES\n" + "\n".join(lines)
 
 
-def pay_flow(page, picked):
-    """Drive the Razorpay popup to UPI, notify you, and wait for the result."""
-    frame, text = wait_checkout_ready(page)
+def attach_sniffers(ctx, page, info):
+    """Record Razorpay traffic and any upi:// payment link found in responses."""
+    def on_response(r):
+        try:
+            u = r.url
+            if "razorpay" not in u:
+                return
+            info["log"].append(f"{r.status} {u.split('?')[0][-80:]}")
+            ct = (r.headers.get("content-type") or "").lower()
+            if "json" in ct or "text" in ct or "javascript" in ct:
+                t = r.text().replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
+                for m in re.findall(r"upi://[^\"'\s\\<>]+", t):
+                    if m not in info["upi"]:
+                        info["upi"].append(m)
+        except Exception:
+            pass
 
-    # Always send what the checkout looks like right now
+    def on_failed(req):
+        try:
+            if "razorpay" in req.url:
+                info["log"].append(f"FAILED {req.url.split('?')[0][-70:]} {req.failure}")
+        except Exception:
+            pass
+
+    def on_console(msg):
+        try:
+            if msg.type == "error" and len(info["console"]) < 8:
+                info["console"].append(msg.text[:150])
+        except Exception:
+            pass
+
+    ctx.on("response", on_response)
+    ctx.on("requestfailed", on_failed)
+    page.on("console", on_console)
+
+
+def send_upi_qr(links, picked):
+    """Turn each upi:// link into a QR image and send it, plus the link text."""
+    sent = 0
+    for link in links[:2]:
+        try:
+            import qrcode
+            qrcode.make(link).save("qr.png")
+            telegram_photo("qr.png", "Scan this QR in any UPI app. Slots: " + ", ".join(picked))
+            sent += 1
+        except Exception as e:
+            print("QR generation failed:", e)
+        telegram("UPI payment link:\n" + link)
+    return sent > 0
+
+
+def pay_flow(page, picked, info):
+    """Open the Razorpay checkout, get you a QR, and wait for the result."""
+    frame, text = wait_checkout_ready(page)
+    ready = frame is not None and len(text) > 40 and bool(READY_RE.search(text))
+
     page.screenshot(path="state.png")
     telegram_photo("state.png", "Checkout state")
     telegram(frames_report(page))
+    telegram("RAZORPAY REQUESTS\n" + ("\n".join(info["log"][:25]) or "none")
+             + "\n\nCONSOLE ERRORS\n" + ("\n".join(info["console"]) or "none"))
 
-    if frame is None or not (len(text) > 40 and READY_RE.search(text)):
-        telegram("Checkout did not render usable content. Check the screenshot and FRAMES above.\n"
-                 f"Book manually: {URL}")
+    qr_sent = False
+    if info["upi"]:
+        qr_sent = send_upi_qr(info["upi"], picked)
+
+    if ready:
+        # Contact screen first, if the checkout asks for one
+        if frame.get_by_text(re.compile(r"\bUPI\b")).count() == 0:
+            click_text(frame, r"^\s*Continue\s*$")
+            page.wait_for_timeout(3000)
+        click_text(frame, r"\bUPI\b")
+        page.wait_for_timeout(3000)
+        click_text(frame, r"UPI QR|Show QR|Scan|QR code")
+        page.wait_for_timeout(4000)
+        shot(page, "pay.png")
+        telegram_photo("pay.png", "Payment screen. If this shows a QR, save the image and scan it "
+                                  "from the gallery in PhonePe/GPay.")
+        if info["upi"] and not qr_sent:
+            send_upi_qr(info["upi"], picked)
+    elif not info["upi"]:
+        telegram("Checkout did not render and no UPI link was found. "
+                 f"Check the diagnostics above.\nBook manually: {URL}")
         return
 
-    try:
-        btns = frame.locator("button, [role=button]").all_inner_texts()
-        telegram("Buttons: " + " / ".join(b.strip().replace("\n", " ") for b in btns[:30] if b.strip()))
-    except Exception:
-        pass
-
-    # If we're on a contact screen rather than the payment options, continue first
-    if frame.get_by_text(re.compile(r"\bUPI\b")).count() == 0:
-        click_text(frame, r"^\s*Continue\s*$")
-        page.wait_for_timeout(3000)
-
-    click_text(frame, r"\bUPI\b")
-    page.wait_for_timeout(3000)
-
-    if UPI_ID:
-        filled = False
-        for _ in range(2):
-            try:
-                frame.get_by_placeholder(re.compile(r"@|upi", re.I)).first.fill(UPI_ID, timeout=4000)
-                filled = True
-                break
-            except Exception:
-                click_text(frame, r"UPI ID|Add new UPI|Enter UPI")
-                page.wait_for_timeout(2000)
-        if filled:
-            click_text(frame, r"^\s*(Verify and Pay|Pay|Continue)")
-            page.wait_for_timeout(4000)
-            shot(page, "pay.png")
-            telegram_photo("pay.png", "UPI request sent. Approve it in your UPI app.")
-        else:
-            shot(page, "pay.png")
-            telegram_photo("pay.png", "Could not find the UPI ID field. See FRAMES above.")
-    else:
-        click_text(frame, r"UPI QR|Show QR|QR code")
-        page.wait_for_timeout(3000)
-        shot(page, "pay.png")
-        telegram_photo("pay.png",
-                       "Save this image, then in PhonePe/GPay choose scan from gallery and pay. "
-                       f"Slots: {', '.join(picked)}")
-
-    # Keep the session open and watch for the result
+    # Keep the session open (this keeps any slot hold active) and watch for the result
     deadline = time.time() + PAY_WAIT
     while time.time() < deadline:
         page.wait_for_timeout(3000)
@@ -321,8 +350,10 @@ def book_slots(browser, targets, all_names):
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
+    info = {"log": [], "upi": [], "console": []}
     try:
         load_page(page)
+        attach_sniffers(ctx, page, info)
 
         labels = page.locator("label:has(input[type=checkbox])")
         if labels.count() != len(all_names):
@@ -352,7 +383,7 @@ def book_slots(browser, targets, all_names):
 
         page.get_by_role("button", name=re.compile(r"proceed to payment", re.I)).click()
         telegram("Form submitted for:\n" + "\n".join(picked) + "\nOpening payment...")
-        pay_flow(page, picked)
+        pay_flow(page, picked, info)
     finally:
         ctx.close()
 
@@ -382,9 +413,14 @@ def main():
     except Exception:
         prev = set()
 
+    headed = bool(os.environ.get("DISPLAY"))      # set by xvfb-run
+    print("Browser mode:", "headed (virtual display)" if headed else "headless")
+
     end = time.time() + RUN_MINUTES * 60
     with sync_playwright() as p:
-        browser = p.chromium.launch(args=["--disable-blink-features=AutomationControlled"])
+        browser = p.chromium.launch(
+            headless=not headed,
+            args=["--disable-blink-features=AutomationControlled"])
 
         if os.environ.get("TEST_BOOK") == "true":
             print("TEST_BOOK: booking the first open slot, ignoring the time window")
