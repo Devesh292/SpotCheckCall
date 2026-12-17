@@ -30,23 +30,34 @@ window.chrome = window.chrome || {runtime: {}};
 Object.defineProperty(navigator, 'languages', {get: () => ['en-IN', 'en']});
 """
 
+# Visible text, including text inside shadow DOM.
 VISIBLE_TEXT_JS = """
 () => {
-  const root = document.body || document.documentElement;
-  if (!root) return '';
   const out = [];
-  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  let n;
-  while ((n = w.nextNode())) {
-    const p = n.parentElement;
-    if (!p) continue;
-    const t = p.tagName;
-    if (t === 'SCRIPT' || t === 'STYLE' || t === 'NOSCRIPT') continue;
-    const s = n.textContent.trim();
-    if (s) out.push(s);
-  }
+  const skip = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT']);
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const s = node.textContent.trim();
+      if (s && node.parentElement && !skip.has(node.parentElement.tagName)) out.push(s);
+      return;
+    }
+    if (node.nodeType === 1 && skip.has(node.tagName)) return;
+    if (node.shadowRoot) walk(node.shadowRoot);
+    node.childNodes.forEach(walk);
+  };
+  walk(document.body || document.documentElement);
   return out.join(' | ');
 }
+"""
+
+FRAME_DOM_JS = """
+() => ({
+  htmlLen: document.documentElement.outerHTML.length,
+  bodyKids: document.body ? document.body.children.length : -1,
+  shadowRoots: Array.from(document.querySelectorAll('*')).filter(e => e.shadowRoot).length,
+  title: document.title
+})
 """
 
 # Reads every slot checkbox in page order, with the day heading it sits under.
@@ -203,7 +214,7 @@ def telegram_photo(path, caption=""):
 
 # ---------- Razorpay checkout ----------
 def vis_text(frame):
-    """Visible text of a frame, ignoring script/style content."""
+    """Visible text of a frame, ignoring script/style content, piercing shadow DOM."""
     try:
         return frame.evaluate(VISIBLE_TEXT_JS) or ""
     except Exception:
@@ -227,7 +238,7 @@ def best_rz_frame(page):
 READY_RE = re.compile(r"UPI|Card|Netbanking|Wallet|Pay|Continue|Contact|Mobile|Phone|Email", re.I)
 
 
-def wait_checkout_ready(page, timeout=45):
+def wait_checkout_ready(page, timeout=60):
     """Wait until the checkout shows real, visible content."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -263,14 +274,33 @@ def frames_report(page):
     return "FRAMES\n" + "\n".join(lines)
 
 
+def iframe_info(page):
+    """Is the checkout iframe element present, visible, and how big is it?"""
+    try:
+        loc = page.locator("iframe.razorpay-checkout-frame, iframe[src*='razorpay']")
+        n = loc.count()
+        if n == 0:
+            return "iframe elements: 0"
+        parts = []
+        for i in range(min(n, 3)):
+            el = loc.nth(i)
+            parts.append(f"#{i} visible={el.is_visible()} box={el.bounding_box()}")
+        return "iframe elements: " + "; ".join(parts)
+    except Exception as e:
+        return f"iframe info failed: {str(e)[:100]}"
+
+
 def attach_sniffers(ctx, page, info):
-    """Record Razorpay traffic and any upi:// payment link found in responses."""
+    """Record Razorpay API traffic and any upi:// payment link found in responses."""
     def on_response(r):
         try:
             u = r.url
             if "razorpay" not in u:
                 return
-            info["log"].append(f"{r.status} {u.split('?')[0][-80:]}")
+            if "checkout-static" in u or re.search(r"\.(js|css|woff2?|png|svg|jpg|gif)(\?|$)", u):
+                info["static"] += 1
+                return
+            info["log"].append(f"{r.status} {r.request.method} {u.split('?')[0][-80:]}")
             ct = (r.headers.get("content-type") or "").lower()
             if "json" in ct or "text" in ct or "javascript" in ct:
                 t = r.text().replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
@@ -320,9 +350,22 @@ def pay_flow(page, picked, info):
     ready = frame is not None and len(text) > 40 and bool(READY_RE.search(text))
 
     page.screenshot(path="state.png")
-    telegram_photo("state.png", "Checkout state")
+    telegram_photo("state.png", "Checkout state (full page)")
+    shot(page, "frame.png")
+    telegram_photo("frame.png", "Checkout frame only")
+
+    try:
+        dom = frame.evaluate(FRAME_DOM_JS) if frame else "no razorpay frame"
+    except Exception as e:
+        dom = f"could not read: {str(e)[:100]}"
+    telegram("CHECKOUT DIAGNOSTICS\n"
+             f"Chrome: {'headed (xvfb)' if os.environ.get('DISPLAY') else 'headless'}\n"
+             f"{iframe_info(page)}\n"
+             f"Frame DOM: {dom}\n"
+             f"Static files loaded: {info['static']}\n"
+             f"Text found: {len(text)} chars")
     telegram(frames_report(page))
-    telegram("RAZORPAY REQUESTS\n" + ("\n".join(info["log"][:25]) or "none")
+    telegram("RAZORPAY API REQUESTS\n" + ("\n".join(info["log"][:40]) or "none")
              + "\n\nCONSOLE ERRORS\n" + ("\n".join(info["console"]) or "none"))
 
     qr_sent = False
@@ -381,7 +424,7 @@ def book_slots(browser, targets):
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
-    info = {"log": [], "upi": [], "console": []}
+    info = {"log": [], "upi": [], "console": [], "static": 0}
     try:
         load_page(page)
         attach_sniffers(ctx, page, info)
