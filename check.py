@@ -1,4 +1,4 @@
-import json, os, re, time, urllib.parse, urllib.request
+import atexit, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
 URL = "https://www.micheck123.com/book"
@@ -7,7 +7,7 @@ RUN_MINUTES = 340      # how long one job keeps checking
 INTERVAL = 60          # seconds between checks
 USER = "deveshsalke"
 MAX_SPOKEN = 3         # max slots read out in the voice message
-PAY_WAIT = 480         # seconds to keep the payment session open for you
+PAY_WAIT = 90 if os.environ.get("TEST_BOOK") == "true" else 480   # seconds to hold the payment session
 
 # Booking window, 24h clock, both ends inclusive: 6:30 PM to 9:30 PM
 WIN_START = 18 * 60 + 30
@@ -21,6 +21,7 @@ TG_TOKEN = os.environ.get("TG_TOKEN") or "9233680121:AAF1atm9m3gVylTUhqEY6lsT7y9
 TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
 
 TIME_FIND = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
+SECRET_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -60,6 +61,19 @@ FRAME_DOM_JS = """
 })
 """
 
+IFRAME_STYLE_JS = """
+() => Array.from(document.querySelectorAll('iframe'))
+  .filter(f => (f.src || '').includes('razorpay') || (f.className || '').includes('razorpay'))
+  .map(f => {
+    const cs = getComputedStyle(f);
+    const p = f.parentElement;
+    const pcs = p ? getComputedStyle(p) : null;
+    return {cls: f.className, display: cs.display, visibility: cs.visibility,
+            opacity: cs.opacity, w: cs.width, h: cs.height,
+            parentClass: p ? p.className : null, parentDisplay: pcs ? pcs.display : null};
+  })
+"""
+
 # Reads every slot checkbox in page order, with the day heading it sits under.
 SLOTS_JS = """
 () => {
@@ -93,6 +107,40 @@ SLOTS_JS = """
   return out;
 }
 """
+
+
+# ---------- environment setup ----------
+def ensure_qrcode():
+    try:
+        import qrcode  # noqa: F401
+    except ImportError:
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "qrcode[pil]"],
+                           check=True, timeout=120)
+            print("Installed qrcode")
+        except Exception as e:
+            print("Could not install qrcode:", e)
+
+
+def start_display():
+    """Start a virtual screen so Chrome can run headed (payment widgets prefer it)."""
+    if os.environ.get("DISPLAY"):
+        return
+    if not shutil.which("Xvfb"):
+        print("Xvfb not found; running headless")
+        return
+    try:
+        proc = subprocess.Popen(["Xvfb", ":99", "-screen", "0", "1280x1024x24"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atexit.register(proc.terminate)
+        time.sleep(2)
+        os.environ["DISPLAY"] = ":99"
+    except Exception as e:
+        print("Could not start Xvfb:", e)
+
+
+def short(s, n=200):
+    return SECRET_RE.sub("<redacted>", (s or "").replace("\n", " "))[:n]
 
 
 # ---------- page loading ----------
@@ -238,7 +286,7 @@ def best_rz_frame(page):
 READY_RE = re.compile(r"UPI|Card|Netbanking|Wallet|Pay|Continue|Contact|Mobile|Phone|Email", re.I)
 
 
-def wait_checkout_ready(page, timeout=60):
+def wait_checkout_ready(page, timeout=40):
     """Wait until the checkout shows real, visible content."""
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -265,17 +313,8 @@ def shot(page, path):
         page.screenshot(path=path)
 
 
-def frames_report(page):
-    lines = []
-    for f in page.frames:
-        u = (f.url or "").split("?")[0][:90]
-        t = vis_text(f)[:200]
-        lines.append(f"- {u}\n  text: {t or '(none)'}")
-    return "FRAMES\n" + "\n".join(lines)
-
-
 def iframe_info(page):
-    """Is the checkout iframe element present, visible, and how big is it?"""
+    """Is the checkout iframe element present, visible, and how is it styled?"""
     try:
         loc = page.locator("iframe.razorpay-checkout-frame, iframe[src*='razorpay']")
         n = loc.count()
@@ -285,16 +324,48 @@ def iframe_info(page):
         for i in range(min(n, 3)):
             el = loc.nth(i)
             parts.append(f"#{i} visible={el.is_visible()} box={el.bounding_box()}")
-        return "iframe elements: " + "; ".join(parts)
+        style = page.evaluate(IFRAME_STYLE_JS)
+        return "iframe elements: " + "; ".join(parts) + f"\niframe CSS: {style}"
     except Exception as e:
         return f"iframe info failed: {str(e)[:100]}"
 
 
+def main_page_state(page):
+    """What the booking page itself says after clicking Proceed to Payment."""
+    out = []
+    try:
+        out.append("Razorpay object on page: " + str(page.evaluate("typeof window.Razorpay")))
+    except Exception:
+        pass
+    try:
+        btns = [b.strip().replace("\n", " ") for b in page.locator("button").all_inner_texts() if b.strip()]
+        out.append("Page buttons: " + " / ".join(btns[:12]))
+    except Exception:
+        pass
+    try:
+        alerts = page.locator("[role=alert], [class*=toast i], [class*=error i], [class*=Toastify]").all_inner_texts()
+        alerts = [a.strip().replace("\n", " ") for a in alerts if a.strip()]
+        out.append("Alerts/errors on page: " + (" | ".join(alerts)[:300] or "none"))
+    except Exception:
+        pass
+    return "\n".join(out)
+
+
 def attach_sniffers(ctx, page, info):
-    """Record Razorpay API traffic and any upi:// payment link found in responses."""
+    """Record the site's own API calls, Razorpay API traffic and any upi:// link."""
     def on_response(r):
         try:
             u = r.url
+            rt = r.request.resource_type
+            if "micheck123.com" in u:
+                if rt in ("xhr", "fetch") and (r.request.method != "GET" or "_rsc" not in u):
+                    body = ""
+                    try:
+                        body = short(r.text())
+                    except Exception:
+                        pass
+                    info["site"].append(f"{r.status} {r.request.method} {u.split('?')[0][-60:]} -> {body}")
+                return
             if "razorpay" not in u:
                 return
             if "checkout-static" in u or re.search(r"\.(js|css|woff2?|png|svg|jpg|gif)(\?|$)", u):
@@ -304,7 +375,7 @@ def attach_sniffers(ctx, page, info):
             ct = (r.headers.get("content-type") or "").lower()
             if "json" in ct or "text" in ct or "javascript" in ct:
                 t = r.text().replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
-                for m in re.findall(r"upi://[^\"'\s\\<>]+", t):
+                for m in re.findall(r"upi://pay\?[^\"'\s\\<>]+", t):
                     if m not in info["upi"]:
                         info["upi"].append(m)
         except Exception:
@@ -312,21 +383,29 @@ def attach_sniffers(ctx, page, info):
 
     def on_failed(req):
         try:
-            if "razorpay" in req.url:
+            if "razorpay" in req.url or "micheck123" in req.url:
                 info["log"].append(f"FAILED {req.url.split('?')[0][-70:]} {req.failure}")
         except Exception:
             pass
 
     def on_console(msg):
         try:
-            if msg.type == "error" and len(info["console"]) < 8:
-                info["console"].append(msg.text[:150])
+            if msg.type in ("error", "warning") and len(info["console"]) < 12:
+                info["console"].append(f"{msg.type}: {short(msg.text, 160)}")
+        except Exception:
+            pass
+
+    def on_pageerror(err):
+        try:
+            if len(info["console"]) < 12:
+                info["console"].append("pageerror: " + short(str(err), 160))
         except Exception:
             pass
 
     ctx.on("response", on_response)
     ctx.on("requestfailed", on_failed)
     page.on("console", on_console)
+    page.on("pageerror", on_pageerror)
 
 
 def send_upi_qr(links, picked):
@@ -351,28 +430,29 @@ def pay_flow(page, picked, info):
 
     page.screenshot(path="state.png")
     telegram_photo("state.png", "Checkout state (full page)")
-    shot(page, "frame.png")
-    telegram_photo("frame.png", "Checkout frame only")
 
     try:
         dom = frame.evaluate(FRAME_DOM_JS) if frame else "no razorpay frame"
     except Exception as e:
         dom = f"could not read: {str(e)[:100]}"
     telegram("CHECKOUT DIAGNOSTICS\n"
-             f"Chrome: {'headed (xvfb)' if os.environ.get('DISPLAY') else 'headless'}\n"
+             f"Chrome: {'headed (virtual display)' if os.environ.get('DISPLAY') else 'headless'}\n"
              f"{iframe_info(page)}\n"
              f"Frame DOM: {dom}\n"
              f"Static files loaded: {info['static']}\n"
-             f"Text found: {len(text)} chars")
-    telegram(frames_report(page))
-    telegram("RAZORPAY API REQUESTS\n" + ("\n".join(info["log"][:40]) or "none")
-             + "\n\nCONSOLE ERRORS\n" + ("\n".join(info["console"]) or "none"))
+             f"Text found in checkout: {len(text)} chars\n"
+             f"{main_page_state(page)}")
+    telegram("SITE API CALLS (after form submit)\n" + ("\n".join(info["site"][:15]) or "none")
+             + "\n\nRAZORPAY API CALLS\n" + ("\n".join(info["log"][:25]) or "none")
+             + "\n\nCONSOLE\n" + ("\n".join(info["console"]) or "none"))
 
     qr_sent = False
     if info["upi"]:
         qr_sent = send_upi_qr(info["upi"], picked)
 
     if ready:
+        shot(page, "frame.png")
+        telegram_photo("frame.png", "Checkout frame")
         # Contact screen first, if the checkout asks for one
         if frame.get_by_text(re.compile(r"\bUPI\b")).count() == 0:
             click_text(frame, r"^\s*Continue\s*$")
@@ -387,7 +467,7 @@ def pay_flow(page, picked, info):
         if info["upi"] and not qr_sent:
             send_upi_qr(info["upi"], picked)
     elif not info["upi"]:
-        telegram("Checkout did not render and no UPI link was found. "
+        telegram("Checkout did not open and no UPI link was found. "
                  f"Check the diagnostics above.\nBook manually: {URL}")
         return
 
@@ -413,7 +493,7 @@ def pay_flow(page, picked, info):
             return
     page.screenshot(path="done.png")
     telegram_photo("done.png", "Timed out waiting for payment")
-    telegram(f"Stopped waiting after {PAY_WAIT // 60} minutes. "
+    telegram(f"Stopped waiting after {PAY_WAIT // 60 or 1} minute(s). "
              f"If you didn't pay, the slot may be released.\nBook manually: {URL}")
 
 
@@ -424,7 +504,7 @@ def book_slots(browser, targets):
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
-    info = {"log": [], "upi": [], "console": [], "static": 0}
+    info = {"log": [], "site": [], "upi": [], "console": [], "static": 0}
     try:
         load_page(page)
         attach_sniffers(ctx, page, info)
@@ -481,12 +561,15 @@ def main():
         telegram("Test message from slot checker")
         return
 
+    ensure_qrcode()
+    start_display()
+
     try:
         prev = set(json.load(open(STATE)))
     except Exception:
         prev = set()
 
-    headed = bool(os.environ.get("DISPLAY"))      # set by xvfb-run
+    headed = bool(os.environ.get("DISPLAY"))
     print("Browser mode:", "headed (virtual display)" if headed else "headless")
 
     end = time.time() + RUN_MINUTES * 60
