@@ -1,16 +1,22 @@
-import atexit, json, os, re, shutil, subprocess, sys, time, urllib.parse, urllib.request
+import atexit, json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
 from playwright.sync_api import sync_playwright
 
 URL = "https://www.micheck123.com/book"
 SPOTS_API = "https://micheck123.com/api/spots/"
 STATE = "state.json"
 RUN_MINUTES = 340      # how long one job keeps checking
-INTERVAL = 60          # seconds between checks
+INTERVAL = 60          # seconds between checks (lower = faster detection, more load on the site)
 USER = "deveshsalke"
 MAX_SPOKEN = 3         # max slots read out in the voice message
-PAY_WAIT = 120 if os.environ.get("TEST_BOOK") == "true" else 480   # seconds to hold the payment session
+
+TEST_BOOK = os.environ.get("TEST_BOOK") == "true"
+PAY_WAIT = 180 if TEST_BOOK else 480   # seconds to keep the payment sessions open for you
+ONE_QR_PER_SLOT = True                 # False = one combined booking and one QR for all slots
+MAX_QR = 4                             # max slots booked per round
+TEST_SLOTS = 3                         # slots booked in booking-test mode
 
 # Booking window, 24h clock, both ends inclusive: 6:30 PM to 9:30 PM
+# (calls go out for ANY newly opened slot; only these are auto-booked)
 WIN_START = 18 * 60 + 30
 WIN_END = 21 * 60 + 30
 
@@ -23,6 +29,9 @@ TG_CHAT = os.environ.get("TG_CHAT") or "8842679955"
 
 TIME_FIND = re.compile(r"\d{1,2}:\d{2}\s*[AP]M", re.I)
 SECRET_RE = re.compile(r"[A-Za-z0-9_\-]{40,}")
+READY_RE = re.compile(r"UPI|Card|Netbanking|Wallet|Pay|Continue|Contact|Mobile|Phone|Email", re.I)
+SUCCESS_RE = re.compile(r"payment (is )?successful|booking (is )?confirmed|registration (is )?(confirmed|successful)", re.I)
+FAIL_RE = re.compile(r"payment failed|transaction failed", re.I)
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
@@ -51,28 +60,6 @@ VISIBLE_TEXT_JS = """
   walk(document.body || document.documentElement);
   return out.join(' | ');
 }
-"""
-
-FRAME_DOM_JS = """
-() => ({
-  htmlLen: document.documentElement.outerHTML.length,
-  bodyKids: document.body ? document.body.children.length : -1,
-  shadowRoots: Array.from(document.querySelectorAll('*')).filter(e => e.shadowRoot).length,
-  title: document.title
-})
-"""
-
-IFRAME_STYLE_JS = """
-() => Array.from(document.querySelectorAll('iframe'))
-  .filter(f => (f.src || '').includes('razorpay') || (f.className || '').includes('razorpay'))
-  .map(f => {
-    const cs = getComputedStyle(f);
-    const p = f.parentElement;
-    const pcs = p ? getComputedStyle(p) : null;
-    return {cls: f.className, display: cs.display, visibility: cs.visibility,
-            opacity: cs.opacity, w: cs.width, h: cs.height,
-            parentClass: p ? p.className : null, parentDisplay: pcs ? pcs.display : null};
-  })
 """
 
 # Reads every slot checkbox in page order, with the day heading it sits under.
@@ -124,7 +111,7 @@ def ensure_qrcode():
 
 
 def start_display():
-    """Start a virtual screen so Chrome can run headed (payment widgets prefer it)."""
+    """Start a virtual screen so Chrome can run headed (the payment popup needs it)."""
     if os.environ.get("DISPLAY"):
         return
     if not shutil.which("Xvfb"):
@@ -140,22 +127,28 @@ def start_display():
         print("Could not start Xvfb:", e)
 
 
+def launch(p, headed):
+    return p.chromium.launch(headless=not headed,
+                             args=["--disable-blink-features=AutomationControlled"])
+
+
 def short(s, n=200):
     return SECRET_RE.sub("<redacted>", (s or "").replace("\n", " "))[:n]
 
 
 # ---------- page loading ----------
-def load_page(page):
-    """Open the booking page, retrying on timeouts."""
+def load_page(page, settle=True):
+    """Open the booking page, retrying on timeouts. settle=False skips the extra wait (faster)."""
     last = None
     for attempt in range(1, 4):
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=90000)
             page.wait_for_selector(r"text=/\d{1,2}:\d{2}\s*[AP]M/i", timeout=60000)
-            try:
-                page.wait_for_load_state("networkidle", timeout=15000)
-            except Exception:
-                pass
+            if settle:
+                try:
+                    page.wait_for_load_state("networkidle", timeout=15000)
+                except Exception:
+                    pass
             return
         except Exception as e:
             last = e
@@ -187,7 +180,7 @@ def fetch_slots(browser):
     ctx = browser.new_context(user_agent=UA)
     page = ctx.new_page()
     try:
-        load_page(page)
+        load_page(page, settle=False)
         return read_slots(page)[0]
     finally:
         ctx.close()
@@ -299,6 +292,21 @@ def call(slots_open):
         print(f"Call to @{USER}:", r.status, r.read().decode(errors="ignore")[:300])
 
 
+def alert_async(slots_open):
+    """Place the call in the background (with one retry) so scanning and booking never wait on it."""
+    def run():
+        for attempt in (1, 2):
+            try:
+                call(slots_open)
+                return
+            except Exception as e:
+                print(f"Call attempt {attempt} failed:", e)
+                time.sleep(2)
+    t = threading.Thread(target=run)
+    t.start()
+    return t
+
+
 def telegram(text):
     if not (TG_TOKEN and TG_CHAT):
         print("Telegram not configured:", text)
@@ -339,32 +347,16 @@ def vis_text(frame):
         return ""
 
 
-def rz_frames(page):
-    return [f for f in page.frames if "razorpay" in (f.url or "")]
-
-
 def best_rz_frame(page):
     """The Razorpay frame with the most visible content, and its text."""
     best, best_txt = None, ""
-    for f in rz_frames(page):
+    for f in page.frames:
+        if "razorpay" not in (f.url or ""):
+            continue
         t = vis_text(f)
         if best is None or len(t) > len(best_txt):
             best, best_txt = f, t
     return best, best_txt
-
-
-READY_RE = re.compile(r"UPI|Card|Netbanking|Wallet|Pay|Continue|Contact|Mobile|Phone|Email", re.I)
-
-
-def wait_checkout_ready(page, timeout=40):
-    """Wait until the checkout shows real, visible content."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        f, t = best_rz_frame(page)
-        if f is not None and len(t) > 40 and READY_RE.search(t):
-            return f, t
-        page.wait_for_timeout(1500)
-    return best_rz_frame(page)
 
 
 def click_text(frame, pattern, timeout=3000):
@@ -375,76 +367,26 @@ def click_text(frame, pattern, timeout=3000):
         return False
 
 
-def shot(page, path):
-    """Screenshot the checkout popup, or the whole page if that fails."""
-    try:
-        page.locator("iframe.razorpay-checkout-frame").first.screenshot(path=path, timeout=5000)
-    except Exception:
-        page.screenshot(path=path)
-
-
-def iframe_info(page):
-    """Is the checkout iframe element present, visible, and how is it styled?"""
-    try:
-        loc = page.locator("iframe.razorpay-checkout-frame, iframe[src*='razorpay']")
-        n = loc.count()
-        if n == 0:
-            return "iframe elements: 0"
-        parts = []
-        for i in range(min(n, 3)):
-            el = loc.nth(i)
-            parts.append(f"#{i} visible={el.is_visible()} box={el.bounding_box()}")
-        style = page.evaluate(IFRAME_STYLE_JS)
-        return "iframe elements: " + "; ".join(parts) + f"\niframe CSS: {style}"
-    except Exception as e:
-        return f"iframe info failed: {str(e)[:100]}"
-
-
-def main_page_state(page):
-    """What the booking page itself says after the clicks."""
-    out = []
-    try:
-        out.append("Razorpay object on page: " + str(page.evaluate("typeof window.Razorpay")))
-    except Exception:
-        pass
-    try:
-        btns = [b.strip().replace("\n", " ") for b in page.locator("button").all_inner_texts() if b.strip()]
-        out.append("Page buttons: " + " / ".join(btns[:12]))
-    except Exception:
-        pass
-    try:
-        alerts = page.locator("[role=alert], [class*=toast i], [class*=error i], [class*=Toastify]").all_inner_texts()
-        alerts = [a.strip().replace("\n", " ") for a in alerts if a.strip()]
-        out.append("Alerts/errors on page: " + (" | ".join(alerts)[:300] or "none"))
-    except Exception:
-        pass
-    return "\n".join(out)
-
-
-def attach_sniffers(ctx, page, info):
-    """Record the site's own API calls, Razorpay API traffic and any upi:// link."""
+def attach_sniffers(ctx, info):
+    """Record the site's write calls and any upi:// payment link in Razorpay's responses."""
     def on_response(r):
         try:
             u = r.url
             rt = r.request.resource_type
             if "micheck123.com" in u:
-                if rt in ("xhr", "fetch") and (r.request.method != "GET" or "_rsc" not in u):
+                if rt in ("xhr", "fetch") and r.request.method != "GET":
                     body = ""
                     try:
                         body = short(r.text(), 1500 if "pre-booking" in u else 300)
                     except Exception:
                         pass
                     path = u.split("?")[0].split("micheck123.com")[-1]
-                    info["site"].append(f"{r.status} {r.request.method} {path} -> {body}")
-                    if r.request.method != "GET":
-                        info["writes"].append((r.status, r.request.method, path, body))
+                    info["writes"].append((r.status, r.request.method, path, body))
                 return
             if "razorpay" not in u:
                 return
             if "checkout-static" in u or re.search(r"\.(js|css|woff2?|png|svg|jpg|gif)(\?|$)", u):
-                info["static"] += 1
                 return
-            info["log"].append(f"{r.status} {r.request.method} {u.split('?')[0][-80:]}")
             ct = (r.headers.get("content-type") or "").lower()
             if "json" in ct or "text" in ct or "javascript" in ct:
                 t = r.text().replace("\\u0026", "&").replace("\\/", "/").replace("&amp;", "&")
@@ -454,166 +396,44 @@ def attach_sniffers(ctx, page, info):
         except Exception:
             pass
 
-    def on_failed(req):
-        try:
-            if "razorpay" in req.url or "micheck123" in req.url:
-                info["log"].append(f"FAILED {req.url.split('?')[0][-70:]} {req.failure}")
-        except Exception:
-            pass
-
-    def on_console(msg):
-        try:
-            if msg.type in ("error", "warning") and len(info["console"]) < 12:
-                info["console"].append(f"{msg.type}: {short(msg.text, 160)}")
-        except Exception:
-            pass
-
-    def on_pageerror(err):
-        try:
-            if len(info["console"]) < 12:
-                info["console"].append("pageerror: " + short(str(err), 160))
-        except Exception:
-            pass
-
     ctx.on("response", on_response)
-    ctx.on("requestfailed", on_failed)
-    page.on("console", on_console)
-    page.on("pageerror", on_pageerror)
 
 
-def send_upi_qr(links, picked):
-    """Turn each upi:// link into a QR image and send it, plus the link text."""
-    sent = 0
-    for link in links[:2]:
-        try:
-            import qrcode
-            qrcode.make(link).save("qr.png")
-            telegram_photo("qr.png", "Scan this QR in any UPI app. Slots: " + ", ".join(picked))
-            sent += 1
-        except Exception as e:
-            print("QR generation failed:", e)
-        telegram("UPI payment link:\n" + link)
-    return sent > 0
+def wait_for_upi(page, info, timeout=45):
+    end = time.time() + timeout
+    while time.time() < end:
+        if info["upi"]:
+            return info["upi"][0]
+        page.wait_for_timeout(1000)
+    return None
 
 
-def pay_flow(page, picked, info, before):
-    """Open the Razorpay checkout, send you a QR, hold the session, and report the hold status."""
-    frame, text = wait_checkout_ready(page)
-    ready = frame is not None and len(text) > 40 and bool(READY_RE.search(text))
-
-    page.screenshot(path="state.png")
-    telegram_photo("state.png", "Checkout state (full page)")
-
+def send_upi_qr(link, label, idx):
+    """Turn the upi:// link into a QR image and send it with the slot name and amount."""
+    amt = re.search(r"[?&]am=([\d.]+)", link)
+    cap = f"Slot: {label}" + (f" - Rs {amt.group(1)}" if amt else "")
     try:
-        dom = frame.evaluate(FRAME_DOM_JS) if frame else "no razorpay frame"
+        import qrcode
+        path = f"qr_{idx}.png"
+        qrcode.make(link).save(path)
+        telegram_photo(path, "Scan in any UPI app. " + cap)
     except Exception as e:
-        dom = f"could not read: {str(e)[:100]}"
-    telegram("CHECKOUT DIAGNOSTICS\n"
-             f"Chrome: {'headed (virtual display)' if os.environ.get('DISPLAY') else 'headless'}\n"
-             f"{iframe_info(page)}\n"
-             f"Frame DOM: {dom}\n"
-             f"Static files loaded: {info['static']}\n"
-             f"Text found in checkout: {len(text)} chars\n"
-             f"{main_page_state(page)}")
-    telegram("SITE API CALLS\n" + ("\n".join(info["site"][:15]) or "none")
-             + "\n\nRAZORPAY API CALLS\n" + ("\n".join(info["log"][:25]) or "none")
-             + "\n\nCONSOLE\n" + ("\n".join(info["console"]) or "none"))
-
-    # Is the spot actually held on the site right now?
-    after = spots_snapshot(page.request)
-    if after is None:
-        was_held = None
-        telegram("HOLD CHECK: could not read the site's spot list.")
-    else:
-        lines, was_held = hold_lines(before, after, picked)
-        telegram("HOLD CHECK (checkout open)\n" + "\n".join(lines))
-
-    qr_sent = False
-    if info["upi"]:
-        qr_sent = send_upi_qr(info["upi"], picked)
-
-    if ready:
-        shot(page, "frame.png")
-        telegram_photo("frame.png", "Checkout frame")
-        # Contact screen first, if the checkout asks for one
-        if frame.get_by_text(re.compile(r"\bUPI\b")).count() == 0:
-            click_text(frame, r"^\s*Continue\s*$")
-            page.wait_for_timeout(3000)
-        click_text(frame, r"\bUPI\b")
-        page.wait_for_timeout(3000)
-        click_text(frame, r"UPI QR|Show QR|Scan|QR code")
-        page.wait_for_timeout(4000)
-        shot(page, "pay.png")
-        telegram_photo("pay.png", "Payment screen. If this shows a QR, save the image and scan it "
-                                  "from the gallery in PhonePe/GPay.")
-        if info["upi"] and not qr_sent:
-            send_upi_qr(info["upi"], picked)
-    elif not info["upi"]:
-        telegram("Checkout did not open and no UPI link was found. "
-                 f"Check the diagnostics above.\nBook manually: {URL}")
-        return
-
-    # Keep the session open (pay while this is running) and watch for the result
-    started_wait = time.time()
-    deadline = started_wait + PAY_WAIT
-    last_check = time.time()
-    seen = len(info["writes"])
-    while time.time() < deadline:
-        page.wait_for_timeout(3000)
-
-        # Anything the site itself does while we wait (payment verification, cancellation, ...)
-        for st, mth, path, body in info["writes"][seen:]:
-            telegram(f"Site call: {st} {mth} {path}\n{body[:300]}")
-            if st in (200, 201) and re.search(r"verify|confirm|capture|success", path.lower()):
-                telegram("The site confirmed the payment for:\n" + "\n".join(picked))
-                return
-        seen = len(info["writes"])
-
-        # Is the hold still there?
-        if time.time() - last_check >= 30:
-            last_check = time.time()
-            now = spots_snapshot(page.request)
-            if now is not None and was_held:
-                lines, still = hold_lines(before, now, picked)
-                if not still:
-                    was_held = False
-                    telegram(f"HOLD RELEASED after {int(time.time() - started_wait)}s\n"
-                             + "\n".join(lines))
-
-        f, ftxt = best_rz_frame(page)
-        try:
-            ptxt = page.inner_text("body")
-        except Exception:
-            ptxt = ""
-        if re.search(r"payment (is )?successful|booking (is )?confirmed|registration (is )?(confirmed|successful)|thank you",
-                     ftxt + " " + ptxt, re.I) and "Proceed to Payment" not in ptxt[:2000] + ftxt:
-            page.screenshot(path="done.png")
-            telegram_photo("done.png", "Payment looks successful")
-            telegram("Payment looks successful for:\n" + "\n".join(picked))
-            return
-        if re.search(r"payment failed|transaction failed", ftxt, re.I):
-            shot(page, "done.png")
-            telegram_photo("done.png", "Payment failed")
-            telegram("Payment failed for:\n" + "\n".join(picked) + f"\nTry manually: {URL}")
-            return
-    page.screenshot(path="done.png")
-    telegram_photo("done.png", "Timed out waiting for payment")
-    telegram(f"Stopped waiting after {PAY_WAIT}s. "
-             f"If you didn't pay, the slot may be released.\nBook manually: {URL}")
+        print("QR generation failed:", e)
+    telegram(f"UPI link for {label}:\n{link}")
 
 
 # ---------- booking ----------
-def book_slots(browser, targets):
-    """Tick every target slot, fill the form once, submit, open Razorpay, then run the payment flow.
-    Returns (picked, spot counts from before the hold)."""
+def book_session(browser, names, idx):
+    """Open one browser session, tick `names`, fill the form, open Razorpay, send the QR.
+    Returns a session dict that is kept open so the spot stays held."""
     ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
                               viewport={"width": 1280, "height": 900})
     ctx.add_init_script(HIDE_AUTOMATION)
     page = ctx.new_page()
-    info = {"log": [], "site": [], "writes": [], "upi": [], "console": [], "static": 0}
+    info = {"writes": [], "upi": []}
     try:
         load_page(page)
-        attach_sniffers(ctx, page, info)
+        attach_sniffers(ctx, info)
 
         # Fresh read of the page we are about to click, so positions always match
         slots, order = read_slots(page)
@@ -621,7 +441,7 @@ def book_slots(browser, targets):
         before = spots_snapshot(page.request)      # spot counts before we hold anything
 
         picked = []
-        for name in targets:
+        for name in names:
             if name not in order:
                 print("Skipping, slot not on page anymore:", name)
                 continue
@@ -635,66 +455,204 @@ def book_slots(browser, targets):
                 picked.append(name)
 
         if not picked:
-            raise RuntimeError("No slot could be selected (probably taken already)")
+            raise RuntimeError("slot could not be selected (probably taken already)")
 
         page.locator("input[type=text][required]").first.fill(NAME)
         page.locator("input[type=email]").first.fill(EMAIL)
         page.locator("input[type=tel]").first.fill(MOBILE)
-
         page.get_by_role("button", name=re.compile(r"proceed to payment", re.I)).click()
-        telegram("Form submitted for:\n" + "\n".join(picked) + "\nLooking for the Razorpay pay button...")
 
-        # Step 2: the site shows a "Pay Rs.X with Razorpay" button that opens the popup.
-        # The pattern can't match "Cancel Payment".
+        # Did the site accept the pre-booking?
+        for _ in range(20):
+            pre = [w for w in info["writes"] if "pre-booking" in w[2]]
+            if pre:
+                if pre[0][0] >= 400:
+                    raise RuntimeError(f"site refused the pre-booking: {pre[0][3][:200]}")
+                break
+            page.wait_for_timeout(1000)
+
+        # The site then shows a "Pay Rs.X with Razorpay" button; "Cancel Payment" doesn't match
         pay_btn = page.get_by_role("button", name=re.compile(r"^\s*Pay\b.*Razorpay", re.I)).first
-        try:
-            pay_btn.wait_for(state="visible", timeout=30000)
-            label = " ".join(pay_btn.inner_text().split())
-            pay_btn.click()
-            telegram(f"Clicked: {label}\nOpening checkout...")
-        except Exception as e:
-            telegram("Could not find or click the 'Pay with Razorpay' button: "
-                     + str(e).splitlines()[0])
+        pay_btn.wait_for(state="visible", timeout=30000)
+        pay_btn.click()
 
-        pay_flow(page, picked, info, before)
-        return picked, before
-    finally:
+        link = wait_for_upi(page, info)
+        if not link:
+            # Fallback: click through the checkout to UPI QR
+            frame, _ = best_rz_frame(page)
+            if frame:
+                click_text(frame, r"\bUPI\b")
+                page.wait_for_timeout(2000)
+                click_text(frame, r"UPI QR|Show QR|Scan|QR code")
+            link = wait_for_upi(page, info, timeout=12)
+        if not link:
+            page.screenshot(path=f"nolink_{idx}.png")
+            telegram_photo(f"nolink_{idx}.png", f"No UPI link found for {', '.join(picked)}")
+            raise RuntimeError("no UPI link found")
+
+        label = ", ".join(picked)
+        send_upi_qr(link, label, idx)
+        return {"ctx": ctx, "page": page, "info": info, "picked": picked,
+                "before": before, "label": label, "done": False, "held": None, "seen": 0}
+    except Exception:
         ctx.close()
+        raise
+
+
+def hold_sessions(sessions):
+    """Keep every payment session open (this keeps the spots held) and watch for the results."""
+    try:
+        for s in sessions:
+            s["seen"] = len(s["info"]["writes"])
+        snap = spots_snapshot(sessions[0]["page"].request)
+        for s in sessions:
+            if snap is None:
+                telegram("HOLD CHECK: could not read the site's spot list.")
+                break
+            lines, held = hold_lines(s["before"], snap, s["picked"])
+            s["held"] = held
+            telegram("HOLD CHECK (checkout open)\n" + "\n".join(lines))
+
+        start = time.time()
+        deadline = start + PAY_WAIT
+        last = start
+        while time.time() < deadline and not all(s["done"] for s in sessions):
+            live = next(s for s in sessions if not s["done"])
+            live["page"].wait_for_timeout(3000)
+
+            for s in sessions:
+                if s["done"]:
+                    continue
+                w = s["info"]["writes"]
+                new, s["seen"] = w[s["seen"]:], len(w)
+                for st, mth, path, body in new:
+                    telegram(f"[{s['label']}] site call: {st} {mth} {path}\n{body[:300]}")
+                    if st in (200, 201) and re.search(r"verify|confirm|capture|success", path.lower()):
+                        telegram(f"Site confirmed payment for: {s['label']}")
+                        s["done"] = True
+                if s["done"]:
+                    continue
+                f, ftxt = best_rz_frame(s["page"])
+                try:
+                    ptxt = s["page"].inner_text("body")
+                except Exception:
+                    ptxt = ""
+                text = ftxt + " " + ptxt
+                if SUCCESS_RE.search(text) and "Proceed to Payment" not in ptxt[:2000]:
+                    telegram(f"Payment looks successful for: {s['label']}")
+                    s["done"] = True
+                elif FAIL_RE.search(ftxt):
+                    telegram(f"Payment failed for: {s['label']}\nTry manually: {URL}")
+                    s["done"] = True
+
+            if time.time() - last >= 30:
+                last = time.time()
+                snap = spots_snapshot(live["page"].request)
+                if snap is not None:
+                    for s in sessions:
+                        if s["done"] or not s["held"]:
+                            continue
+                        lines, still = hold_lines(s["before"], snap, s["picked"])
+                        if not still:
+                            s["held"] = False
+                            telegram(f"HOLD RELEASED after {int(time.time() - start)}s\n"
+                                     + "\n".join(lines))
+
+        for s in sessions:
+            if not s["done"]:
+                telegram(f"Stopped waiting after {PAY_WAIT}s for: {s['label']}\n"
+                         f"If you didn't pay, the spot may be released.\nBook manually: {URL}")
+    finally:
+        for s in sessions:
+            try:
+                s["ctx"].close()
+            except Exception:
+                pass
 
 
 def book_all(browser, targets):
-    try:
-        picked, before = book_slots(browser, targets)
-    except Exception as e:
-        print("Booking failed:", e)
-        try:
-            telegram(f"Booking FAILED: {str(e).splitlines()[0]}\n"
-                     f"Slots: {', '.join(targets)}\nBook manually: {URL}")
-        except Exception as e2:
-            print("Telegram failed:", e2)
-        return
+    if ONE_QR_PER_SLOT:
+        groups = [[t] for t in targets[:MAX_QR]]
+        if len(targets) > MAX_QR:
+            telegram(f"{len(targets)} slots opened; booking the first {MAX_QR}. "
+                     f"Others: {', '.join(targets[MAX_QR:])}\nBook manually: {URL}")
+    else:
+        groups = [targets]
 
-    # Test mode only: does the hold survive after the script's browser session closes?
-    if os.environ.get("TEST_BOOK") == "true":
+    sessions = []
+    for i, g in enumerate(groups, 1):
+        try:
+            sessions.append(book_session(browser, g, i))
+        except Exception as e:
+            print("Booking failed:", e)
+            try:
+                telegram(f"Booking FAILED for {', '.join(g)}: {str(e).splitlines()[0]}\n"
+                         f"Book manually: {URL}")
+            except Exception as e2:
+                print("Telegram failed:", e2)
+
+    if not sessions:
+        return
+    try:
+        telegram(f"{len(sessions)} payment QR(s) sent. Pay within {PAY_WAIT // 60} minutes; "
+                 "the spots stay held while this session is open.")
+    except Exception:
+        pass
+    hold_sessions(sessions)
+
+    # Test mode only: does the hold survive after the sessions close?
+    if TEST_BOOK:
         try:
             time.sleep(5)
             ctx = browser.new_context(user_agent=UA)
             try:
-                after = spots_snapshot(ctx.request)
+                snap = spots_snapshot(ctx.request)
             finally:
                 ctx.close()
-            if after is None:
-                telegram("HOLD CHECK (after the session closed): could not read the site's spot list.")
+            if snap is None:
+                telegram("HOLD CHECK (after sessions closed): could not read the site's spot list.")
             else:
-                lines, _ = hold_lines(before, after, picked)
-                telegram("HOLD CHECK (after the script closed its session)\n" + "\n".join(lines)
-                         + "\n\nNote: if you paid during the test, HELD here just means the spot is booked.")
+                out = []
+                for s in sessions:
+                    out += hold_lines(s["before"], snap, s["picked"])[0]
+                telegram("HOLD CHECK (after the script closed its sessions)\n" + "\n".join(out)
+                         + "\n\nNote: if you paid during the test, HELD just means the spot is booked.")
         except Exception as e:
             print("Final hold check failed:", e)
 
 
+# ---------- booking worker (runs as its own process so scanning never pauses) ----------
+def run_booking_worker(targets):
+    start_display()
+    headed = bool(os.environ.get("DISPLAY"))
+    print("Booking worker for:", targets, "| browser:", "headed" if headed else "headless")
+    with sync_playwright() as p:
+        browser = launch(p, headed)
+        try:
+            book_all(browser, targets)
+        finally:
+            browser.close()
+
+
+def spawn_booking(targets):
+    try:
+        return subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__),
+                                 "--book", json.dumps(targets)])
+    except Exception as e:
+        print("Could not start booking worker:", e)
+        try:
+            telegram(f"Could not start auto-booking: {e}\nBook manually: {URL}")
+        except Exception:
+            pass
+        return None
+
+
 # ---------- main ----------
 def main():
+    if "--book" in sys.argv:
+        run_booking_worker(json.loads(sys.argv[sys.argv.index("--book") + 1]))
+        return
+
     if os.environ.get("TEST") == "true":
         print("TEST MODE: forcing a call and a Telegram message")
         call(["Monday 6:30 PM", "Tuesday 7:30 PM"])
@@ -704,28 +662,17 @@ def main():
     ensure_qrcode()
     start_display()
 
-    try:
-        prev = set(json.load(open(STATE)))
-    except Exception:
-        prev = set()
-
-    headed = bool(os.environ.get("DISPLAY"))
-    print("Browser mode:", "headed (virtual display)" if headed else "headless")
-
-    end = time.time() + RUN_MINUTES * 60
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=not headed,
-            args=["--disable-blink-features=AutomationControlled"])
-
-        if os.environ.get("TEST_BOOK") == "true":
-            print("TEST_BOOK: booking the first open slot, ignoring the time window")
+    if TEST_BOOK:
+        print(f"TEST_BOOK: booking up to {TEST_SLOTS} open slots, ignoring the time window")
+        headed = bool(os.environ.get("DISPLAY"))
+        with sync_playwright() as p:
+            browser = launch(p, headed)
             try:
                 slots = fetch_slots(browser)
                 open_now = [k for k, v in slots.items() if v]
                 print(f"{len(open_now)} open of {len(slots)}")
                 if open_now:
-                    book_all(browser, open_now[:1])
+                    book_all(browser, open_now[:TEST_SLOTS])
                 else:
                     print("No open slot to test with")
                     telegram("Booking test: no open slot right now.")
@@ -733,8 +680,18 @@ def main():
                 print("Test booking failed:", e)
                 telegram(f"Booking test FAILED: {str(e).splitlines()[0]}")
             browser.close()
-            return
+        return
 
+    try:
+        prev = set(json.load(open(STATE)))
+    except Exception:
+        prev = set()
+
+    print("Scanner: fast headless browser; bookings run in separate headed workers")
+    procs = []
+    end = time.time() + RUN_MINUTES * 60
+    with sync_playwright() as p:
+        browser = launch(p, headed=False)          # scanning never needs a visible browser
         while True:
             started = time.time()
             try:
@@ -750,18 +707,25 @@ def main():
                           f"new: {new or 'none'}; in window: {targets or 'none'}")
                     prev = available
                     json.dump(sorted(prev), open(STATE, "w"))
+                    if new:
+                        alert_async(new)                       # call for ANY new slot, right away
                     if targets:
-                        try:
-                            call(targets)
-                        except Exception as e:
-                            print("Call failed:", e)
-                        book_all(browser, targets)
+                        procs.append(spawn_booking(targets))   # book without pausing the scan
+                    procs = [pr for pr in procs if pr and pr.poll() is None]
             except Exception as e:
                 print(time.strftime("%H:%M:%S"), "Check failed:", str(e).splitlines()[0])
             if time.time() + INTERVAL > end:
                 break
             time.sleep(max(0, INTERVAL - (time.time() - started)))
         browser.close()
+
+    # Let any running booking finish before the job ends
+    for pr in procs:
+        if pr and pr.poll() is None:
+            try:
+                pr.wait(timeout=PAY_WAIT + 300)
+            except Exception:
+                pr.kill()
 
 
 main()
